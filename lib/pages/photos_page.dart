@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../application/account_status.dart';
 import '../application/auto_backup_service.dart';
 import '../application/device_media_service.dart';
 import '../application/frontend_session.dart';
@@ -20,6 +21,7 @@ import '../design/vector_artwork.dart';
 import '../domain/media_timeline.dart';
 import '../domain/models.dart';
 import '../domain/repositories.dart';
+import 'connection_page.dart';
 import 'library_widgets.dart';
 import 'local_edit_sheets.dart';
 import 'media_viewer.dart';
@@ -174,6 +176,102 @@ class DashboardUploadBanner extends StatelessWidget {
   }
 }
 
+class _AccountStatusBanner extends StatefulWidget {
+  final HomeRepository repository;
+  const _AccountStatusBanner({required this.repository});
+
+  @override
+  State<_AccountStatusBanner> createState() => _AccountStatusBannerState();
+}
+
+class _AccountStatusBannerState extends State<_AccountStatusBanner> {
+  bool _retrying = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final session = FrontendSessionScope.maybeOf(context);
+    if (session == null || !session.isAuthenticated) {
+      return const SizedBox.shrink();
+    }
+
+    return ListenableBuilder(
+      listenable: Listenable.merge([session, widget.repository.connection]),
+      builder: (context, _) {
+        final mode = resolveAccountMode(
+          session: session,
+          connectionStatus: widget.repository.connection.status,
+        );
+        if (mode != AccountMode.offlineCached && mode != AccountMode.localAccount) {
+          return const SizedBox.shrink();
+        }
+        final visual = accountModeVisual(mode, serverUri: session.serverUri);
+        final dark = Theme.of(context).brightness == Brightness.dark;
+        final fg = dark ? Color.lerp(visual.color, Colors.white, 0.35)! : visual.color;
+
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Container(
+            key: const ValueKey('account-status-banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: visual.color.withValues(alpha: dark ? 0.18 : 0.1),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: visual.color.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              children: [
+                Icon(visual.icon, size: 18, color: fg),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    visual.shortBanner,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: fg,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                if (mode == AccountMode.offlineCached)
+                  TextButton(
+                    key: const ValueKey('account-status-retry-btn'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      minimumSize: const Size(48, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: _retrying
+                        ? null
+                        : () async {
+                            setState(() => _retrying = true);
+                            await retryServerConnection(
+                              session: session,
+                              repository: widget.repository,
+                            );
+                            if (mounted) setState(() => _retrying = false);
+                          },
+                    child: Text(_retrying ? 'Retrying…' : 'Retry'),
+                  )
+                else
+                  TextButton(
+                    key: const ValueKey('account-status-connect-btn'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      minimumSize: const Size(48, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: () =>
+                        openSpacePage<void>(context, const ConnectionPage()),
+                    child: const Text('Server'),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _EmptyPhotoLibrary extends StatelessWidget {
   final VoidCallback onProfile;
   const _EmptyPhotoLibrary({required this.onProfile});
@@ -188,6 +286,7 @@ class _EmptyPhotoLibrary extends StatelessWidget {
         child: Column(
           children: [
             CartoonHeader(profile: repository.profile, onProfile: onProfile),
+            _AccountStatusBanner(repository: repository),
             DashboardUploadBanner(uploads: repository.uploads),
             SpaceArtwork(
               'empty-garden',
@@ -533,7 +632,9 @@ class _PhotosPageState extends State<PhotosPage> with WidgetsBindingObserver {
     final queryMonth = monthNames[query];
     final queryYear = int.tryParse(query);
 
-    final photos = repository.media.where((photo) {
+    final allMedia = repository.media;
+    final allMediaIds = allMedia.map((item) => item.id).toSet();
+    final photos = allMedia.where((photo) {
       // 1. One-tap filter chips
       if (filter == 'Favorites' && !repository.favorites.contains(photo.id)) {
         return false;
@@ -610,13 +711,11 @@ class _PhotosPageState extends State<PhotosPage> with WidgetsBindingObserver {
         ? {'Search results': photos}
         : groupMediaTimeline(photos, repository.groupFor);
     final columns = _userColumns ?? libraryColumns(context);
-    final ids = selected
-        .where((id) => repository.media.any((item) => item.id == id))
-        .toList();
+    final ids = selected.where(allMediaIds.contains).toList();
     final enabled = ids.isNotEmpty && repository.pendingWrites == 0;
     final allFavorite = ids.isNotEmpty && repository.favorites.containsAll(ids);
     final focused = selecting || searching;
-    if (repository.media.isEmpty && !focused) {
+    if (allMedia.isEmpty && !focused) {
       return ScenarioContent(
         repository: repository,
         child: _EmptyPhotoLibrary(onProfile: widget.onProfile),
@@ -717,6 +816,7 @@ class _PhotosPageState extends State<PhotosPage> with WidgetsBindingObserver {
                                       : null,
                                 ),
                               ),
+                            _AccountStatusBanner(repository: repository),
                           ],
                           DashboardUploadBanner(uploads: repository.uploads),
                           const SizedBox(height: 10),

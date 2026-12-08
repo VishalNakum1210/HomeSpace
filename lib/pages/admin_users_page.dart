@@ -5,6 +5,16 @@ import '../design/space_widgets.dart';
 import '../domain/models.dart';
 import '../domain/repositories.dart';
 
+const int _bytesPerGiB = 1024 * 1024 * 1024;
+
+String _formatGbInput(int bytes) {
+  final gb = bytes / _bytesPerGiB;
+  if ((gb - gb.roundToDouble()).abs() < 0.01) {
+    return gb.round().toString();
+  }
+  return gb.toStringAsFixed(1);
+}
+
 class AdminUsersPage extends StatefulWidget {
   final HomeRepository repository;
   const AdminUsersPage({super.key, required this.repository});
@@ -21,10 +31,15 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
   @override
   void initState() {
     super.initState();
-    _loadUsers();
+    if (widget.repository.profile.isAdmin) {
+      _loadUsers();
+    } else {
+      _loading = false;
+    }
   }
 
   Future<void> _loadUsers() async {
+    if (!widget.repository.profile.isAdmin) return;
     setState(() {
       _loading = true;
       _loadError = null;
@@ -48,7 +63,16 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
   }
 
   Future<void> _showAddUserDialog() async {
-    final payload = await showDialog<({String name, String email, String password, AvatarTone tone, bool isAdmin})>(
+    if (!widget.repository.profile.isAdmin) return;
+    final payload = await showDialog<
+        ({
+          String name,
+          String email,
+          String password,
+          AvatarTone tone,
+          bool isAdmin,
+          int storageQuotaBytes,
+        })>(
       context: context,
       builder: (_) => const _AddFamilyUserDialog(),
     );
@@ -59,6 +83,7 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
         email: payload.email,
         password: payload.password,
         avatarTone: payload.tone,
+        storageQuotaBytes: payload.storageQuotaBytes,
         isAdmin: payload.isAdmin,
       );
       await _loadUsers();
@@ -76,6 +101,38 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
           SnackBar(
             behavior: SnackBarBehavior.floating,
             content: Text('Failed to add user: $e'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showEditStorageDialog(FamilyAccount user) async {
+    if (!widget.repository.profile.isAdmin) return;
+    final nextQuotaBytes = await showDialog<int>(
+      context: context,
+      builder: (_) => _EditStorageQuotaDialog(user: user),
+    );
+    if (nextQuotaBytes == null || !mounted) return;
+    try {
+      await widget.repository.updateFamilyMemberQuota(user.id, nextQuotaBytes);
+      await _loadUsers();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(
+              'Updated ${user.name}\'s storage limit to ${StorageBreakdown.formatBytes(nextQuotaBytes)}.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text('Failed to update storage: $e'),
           ),
         );
       }
@@ -133,6 +190,37 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final style = SpaceStyle.of(context);
+    final isAdmin = widget.repository.profile.isAdmin;
+
+    if (!isAdmin) {
+      return Scaffold(
+        appBar: AppBar(
+          title: const Text('Family Management'),
+          centerTitle: true,
+        ),
+        body: const Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.lock_person_rounded, size: 48),
+                SizedBox(height: 12),
+                Text(
+                  'Admin access required',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                SizedBox(height: 6),
+                Text(
+                  'Only family administrators can manage accounts and add storage.',
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -179,6 +267,9 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
                     final user = _users[index];
                     final usedStr = StorageBreakdown.formatBytes(user.storageUsedBytes);
                     final quotaStr = StorageBreakdown.formatBytes(user.storageQuotaBytes);
+                    final usageRatio = user.storageQuotaBytes > 0
+                        ? (user.storageUsedBytes / user.storageQuotaBytes).clamp(0.0, 1.0)
+                        : 0.0;
 
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 12),
@@ -198,9 +289,13 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
                                 children: [
                                   Row(
                                     children: [
-                                      Text(
-                                        user.name,
-                                        style: text.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                                      Flexible(
+                                        child: Text(
+                                          user.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: text.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                                        ),
                                       ),
                                       const SizedBox(width: 6),
                                       Container(
@@ -232,6 +327,8 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
                                   const SizedBox(height: 2),
                                   Text(
                                     user.email,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: text.bodySmall?.copyWith(color: style.muted),
                                   ),
                                   const SizedBox(height: 4),
@@ -239,16 +336,38 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
                                     'Storage: $usedStr of $quotaStr',
                                     style: text.labelSmall?.copyWith(
                                       fontWeight: FontWeight.w600,
-                                      color: style.accent,
+                                      color: usageRatio >= 0.9 ? const Color(0xFFD32F2F) : style.accentInk,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 5),
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      value: usageRatio,
+                                      minHeight: 5,
+                                      backgroundColor: style.border.withValues(alpha: 0.45),
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        usageRatio >= 0.9 ? const Color(0xFFD32F2F) : const Color(0xFF1A73E8),
+                                      ),
                                     ),
                                   ),
                                 ],
                               ),
                             ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              key: ValueKey('edit-storage-${user.id}'),
+                              icon: const Icon(Icons.storage_rounded),
+                              color: style.accentInk,
+                              tooltip: 'Add or edit storage',
+                              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                              onPressed: () => _showEditStorageDialog(user),
+                            ),
                             IconButton(
                               key: ValueKey('delete-member-${user.id}'),
                               icon: const Icon(Icons.delete_outline_rounded, color: Colors.red),
                               tooltip: 'Remove user',
+                              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                               onPressed: () => _confirmDeleteUser(user),
                             ),
                           ],
@@ -257,6 +376,147 @@ class _AdminUsersPageState extends State<AdminUsersPage> {
                     );
                   },
                 ),
+    );
+  }
+}
+
+class _EditStorageQuotaDialog extends StatefulWidget {
+  final FamilyAccount user;
+  const _EditStorageQuotaDialog({required this.user});
+
+  @override
+  State<_EditStorageQuotaDialog> createState() => _EditStorageQuotaDialogState();
+}
+
+class _EditStorageQuotaDialogState extends State<_EditStorageQuotaDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _gbCtrl = TextEditingController(
+    text: _formatGbInput(widget.user.storageQuotaBytes),
+  );
+
+  @override
+  void dispose() {
+    _gbCtrl.dispose();
+    super.dispose();
+  }
+
+  void _addGb(int deltaGb) {
+    final current = double.tryParse(_gbCtrl.text.trim()) ??
+        (widget.user.storageQuotaBytes / _bytesPerGiB);
+    final next = (current + deltaGb).clamp(1.0, 10000.0);
+    setState(() {
+      _gbCtrl.text = (next - next.roundToDouble()).abs() < 0.01
+          ? next.round().toString()
+          : next.toStringAsFixed(1);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final usedStr = StorageBreakdown.formatBytes(widget.user.storageUsedBytes);
+    final currentQuotaStr = StorageBreakdown.formatBytes(widget.user.storageQuotaBytes);
+    final parsedGb = double.tryParse(_gbCtrl.text.trim());
+    final previewBytes =
+        parsedGb != null && parsedGb > 0 ? (parsedGb * _bytesPerGiB).round() : null;
+    final belowUsage = previewBytes != null &&
+        previewBytes < widget.user.storageUsedBytes;
+
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Row(
+        children: [
+          const Icon(Icons.storage_rounded, color: Color(0xFF1A73E8)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Storage for ${widget.user.name}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Currently used: $usedStr of $currentQuotaStr'),
+              const SizedBox(height: 12),
+              const Text(
+                'Quick add storage',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final step in const [5, 10, 25, 50])
+                    ActionChip(
+                      key: ValueKey('quick-add-${step}gb'),
+                      label: Text('+$step GB'),
+                      onPressed: () => _addGb(step),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              TextFormField(
+                key: const ValueKey('edit-quota-gb-field'),
+                controller: _gbCtrl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Total storage limit (GB)',
+                  suffixText: 'GB',
+                  border: OutlineInputBorder(),
+                ),
+                onChanged: (_) => setState(() {}),
+                validator: (value) {
+                  final parsed = double.tryParse((value ?? '').trim());
+                  if (parsed == null || !parsed.isFinite || parsed <= 0) {
+                    return 'Enter a storage limit greater than 0 GB';
+                  }
+                  if (parsed > 10000) {
+                    return 'Maximum limit per user is 10,000 GB';
+                  }
+                  return null;
+                },
+              ),
+              if (previewBytes != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'New limit: ${StorageBreakdown.formatBytes(previewBytes)}',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ],
+              if (belowUsage) ...[
+                const SizedBox(height: 6),
+                const Text(
+                  'Below current usage: existing files remain, but new uploads will be blocked until usage is under the limit.',
+                  style: TextStyle(fontSize: 12, color: Color(0xFFB45309)),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const ValueKey('save-quota-btn'),
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            final gb = double.parse(_gbCtrl.text.trim());
+            final bytes = (gb * _bytesPerGiB).round();
+            Navigator.pop(context, bytes);
+          },
+          child: const Text('Save Limit'),
+        ),
+      ],
     );
   }
 }
@@ -272,6 +532,7 @@ class _AddFamilyUserDialogState extends State<_AddFamilyUserDialog> {
   final _nameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _quotaGbCtrl = TextEditingController(text: '15');
   final _formKey = GlobalKey<FormState>();
   bool _isAdmin = false;
   AvatarTone _selectedTone = AvatarTone.orange;
@@ -281,6 +542,7 @@ class _AddFamilyUserDialogState extends State<_AddFamilyUserDialog> {
     _nameCtrl.dispose();
     _emailCtrl.dispose();
     _passCtrl.dispose();
+    _quotaGbCtrl.dispose();
     super.dispose();
   }
 
@@ -362,6 +624,42 @@ class _AddFamilyUserDialogState extends State<_AddFamilyUserDialog> {
                 onChanged: (val) => setState(() => _isAdmin = val),
                 contentPadding: EdgeInsets.zero,
               ),
+              const SizedBox(height: 8),
+              const Text('Storage Limit (GB)'),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final gb in const [5, 15, 50, 100])
+                    ChoiceChip(
+                      label: Text('$gb GB'),
+                      selected: _quotaGbCtrl.text.trim() == '$gb',
+                      onSelected: (_) => setState(() => _quotaGbCtrl.text = '$gb'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextFormField(
+                key: const ValueKey('add-member-quota-gb'),
+                controller: _quotaGbCtrl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  suffixText: 'GB',
+                  border: OutlineInputBorder(),
+                ),
+                validator: (v) {
+                  final parsed = double.tryParse((v ?? '').trim());
+                  if (parsed == null || !parsed.isFinite || parsed <= 0) {
+                    return 'Enter quota > 0 GB';
+                  }
+                  if (parsed > 10000) {
+                    return 'Max 10,000 GB';
+                  }
+                  return null;
+                },
+              ),
             ],
           ),
         ),
@@ -375,6 +673,7 @@ class _AddFamilyUserDialogState extends State<_AddFamilyUserDialog> {
           key: const ValueKey('submit-add-member-btn'),
           onPressed: () {
             if (!_formKey.currentState!.validate()) return;
+            final gb = double.parse(_quotaGbCtrl.text.trim());
             Navigator.pop(
               context,
               (
@@ -383,6 +682,7 @@ class _AddFamilyUserDialogState extends State<_AddFamilyUserDialog> {
                 password: _passCtrl.text,
                 tone: _selectedTone,
                 isAdmin: _isAdmin,
+                storageQuotaBytes: (gb * _bytesPerGiB).round(),
               ),
             );
           },

@@ -7,12 +7,15 @@ import 'package:path_provider/path_provider.dart';
 
 import 'app.dart';
 import 'application/auto_backup_service.dart';
+import 'application/device_media_service.dart';
 import 'application/frontend_session.dart';
 import 'data/http_remote_repositories.dart';
 import 'data/local_home_repository.dart';
 import 'data/snapshot_store.dart';
 import 'data/tls_trust.dart';
 import 'domain/models.dart';
+import 'pages/library_widgets.dart';
+import 'pages/media_viewer.dart';
 import 'services/cache_service.dart';
 
 const String defaultServerUrl = String.fromEnvironment(
@@ -34,8 +37,8 @@ Future<void> main() async {
     final docs = await getApplicationDocumentsDirectory();
     await HomeSpaceTlsTrust.initFromDirectory(Directory('${docs.path}/homespace'));
   } catch (_) {}
-  PaintingBinding.instance.imageCache.maximumSize = 2500;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 256 * 1024 * 1024;
+  PaintingBinding.instance.imageCache.maximumSize = 250;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 * 1024 * 1024;
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks([
@@ -59,6 +62,7 @@ Future<void> main() async {
       AutoBackupService.syncConfigToNative(
         serverUri: (activeServerUri ?? session.serverUri)?.toString(),
         token: session.authToken,
+        userId: session.userId,
         trustedCertPins: HomeSpaceTlsTrust.allPins(),
       ).catchError((_) {}),
     );
@@ -67,7 +71,7 @@ Future<void> main() async {
   late final LocalHomeRepository repository;
   final uploadRepo = HttpUploadRepository(
     getServerAddress: () =>
-        connectionRepo.status.address ?? session.serverUri ?? activeServerUri,
+        session.serverUri ?? connectionRepo.status.address ?? activeServerUri,
     getAuthToken: () => session.authToken,
     getExistingMedia: () => repository.media,
     onMediaUploaded: (item, targetAlbumId) async {
@@ -79,12 +83,22 @@ Future<void> main() async {
   );
 
   repository = LocalHomeRepository(
-    store: FileSnapshotStore.android(),
+    store: FileSnapshotStore.android(
+      initialScope: hasSession ? session.userId : null,
+    ),
     customConnection: connectionRepo,
     customUploads: uploadRepo,
     getServerAddress: () =>
-        connectionRepo.status.address ?? session.serverUri ?? activeServerUri,
+        session.serverUri ?? connectionRepo.status.address ?? activeServerUri,
     getAuthToken: () => session.authToken,
+    onSessionUserVerified: (me) => session.syncVerifiedUser(
+      userId: me.userId,
+      email: me.email,
+      name: me.name,
+      avatarTone: me.avatarTone,
+      isAdmin: me.isAdmin,
+    ),
+    onSessionTamperedOrRevoked: () => session.logout(),
     scenario: DemoScenario.parse(
       const String.fromEnvironment(
         'HOMESPACE_SCENARIO',
@@ -95,10 +109,18 @@ Future<void> main() async {
 
   await repository.initialize();
 
-  session.onRemoteLogout = () async {
-    await repository.clearUserData();
+  unawaited(CacheService.enforceCacheLimit().catchError((_) => 0));
+
+  Future<void> handleLogoutCleanup() async {
+    await repository.resetForLogout();
     await CacheService.clearCache();
-  };
+    DeviceMediaService.clearLocalMediaCache();
+    MediaThumbnail.clearLocalCaches();
+    MediaViewer.clearLocalCaches();
+  }
+
+  session.onLogout = handleLogoutCleanup;
+  session.onRemoteLogout = handleLogoutCleanup;
 
   if (activeServerUri != null) {
     unawaited(connectionRepo.connect(activeServerUri));
@@ -116,14 +138,6 @@ Future<void> main() async {
           isAdmin: session.isAdmin,
           serverUri: activeServerUri,
           token: session.authToken!,
-        );
-      } else {
-        unawaited(
-          repository.syncWithServer(
-            serverUri: activeServerUri,
-            token: session.authToken!,
-            clearLocalFirst: false,
-          ).catchError((_) {}),
         );
       }
     } catch (e, st) {

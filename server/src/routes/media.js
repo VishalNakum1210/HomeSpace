@@ -222,6 +222,34 @@ export async function mediaRoutes(fastify, options) {
     return rows;
   }
 
+  async function ensurePhotoPreviewFile(userId, mediaId, originalFullPath) {
+    const previewRelPath = path.posix.join('users', userId, 'previews', `${mediaId}.webp`);
+    const previewFullPath = resolveSafeMediaPath(previewRelPath);
+    if (!previewFullPath) return null;
+    if (fs.existsSync(previewFullPath) && fs.statSync(previewFullPath).size > 0) {
+      return previewFullPath;
+    }
+    const previewsDir = path.dirname(previewFullPath);
+    fs.mkdirSync(previewsDir, { recursive: true, mode: 0o700 });
+    const tempPath = `${previewFullPath}.tmp`;
+    try {
+      await sharp(originalFullPath)
+        .rotate()
+        .resize(1600, 1600, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 82 })
+        .toFile(tempPath);
+      if (fs.existsSync(tempPath) && fs.statSync(tempPath).size > 0) {
+        fs.renameSync(tempPath, previewFullPath);
+        return previewFullPath;
+      }
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
+      return null;
+    } catch (_) {
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
+      return null;
+    }
+  }
+
   function unlinkMediaFiles(rows) {
     for (const row of rows) {
       if (row.original_path) {
@@ -242,6 +270,16 @@ export async function mediaRoutes(fastify, options) {
           } catch (err) {
             console.error(`[DELETE] Error unlinking thumbnail file ${thumbFullPath}:`, err.message);
           }
+        }
+      }
+      if (row.user_id && row.id) {
+        const previewFullPath = resolveSafeMediaPath(
+          path.posix.join('users', row.user_id, 'previews', `${row.id}.webp`)
+        );
+        if (previewFullPath) {
+          try {
+            if (fs.existsSync(previewFullPath)) fs.unlinkSync(previewFullPath);
+          } catch (_) {}
         }
       }
     }
@@ -318,6 +356,9 @@ export async function mediaRoutes(fastify, options) {
       } catch (_) {
         thumbnailRelPath = null;
       }
+      try {
+        await ensurePhotoPreviewFile(userId, mediaId, targetOriginalPath);
+      } catch (_) {}
     } else if (kind === 'video') {
       try {
         fs.mkdirSync(userThumbsDir, { recursive: true, mode: 0o700 });
@@ -1113,8 +1154,40 @@ export async function mediaRoutes(fastify, options) {
     return reply.send(fs.createReadStream(fullPath));
   }
 
+  async function streamPreviewFile(req, reply) {
+    const { id } = req.params;
+    const row = findReadableMediaRow(id, req.user.id);
+    if (!row || !row.original_path) {
+      return reply.code(404).send({
+        error: { code: 'NOT_FOUND', message: 'Media file not found' },
+      });
+    }
+
+    const fullPath = resolveSafeMediaPath(row.original_path);
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      return reply.code(404).send({
+        error: { code: 'FILE_NOT_FOUND', message: 'Media file missing on disk' },
+      });
+    }
+
+    if (row.kind === 'photo') {
+      const previewPath = await ensurePhotoPreviewFile(row.user_id, row.id, fullPath);
+      if (previewPath && fs.existsSync(previewPath)) {
+        const stat = fs.statSync(previewPath);
+        reply.header('Cache-Control', 'private, max-age=3600');
+        reply.header('Vary', 'Authorization');
+        reply.code(200);
+        reply.header('Content-Length', stat.size);
+        reply.header('Content-Type', 'image/webp');
+        return reply.send(fs.createReadStream(previewPath));
+      }
+    }
+
+    return streamFullFile(req, reply);
+  }
+
   fastify.get('/media/:id/file', { preHandler: [fastify.authenticate] }, streamFullFile);
-  fastify.get('/media/:id/preview', { preHandler: [fastify.authenticate] }, streamFullFile);
+  fastify.get('/media/:id/preview', { preHandler: [fastify.authenticate] }, streamPreviewFile);
 
   // 6. Toggle favorite
   fastify.patch('/media/:id', {

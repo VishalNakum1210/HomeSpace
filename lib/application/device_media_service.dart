@@ -249,6 +249,7 @@ class DeviceMediaService {
   static Future<bool> syncBackupConfig({
     String? serverUri,
     String? token,
+    String? userId,
     List<String>? enabledFolders,
     int? backupStartTime,
     Map<String, int>? folderStartTimes,
@@ -263,6 +264,8 @@ class DeviceMediaService {
         if (serverUri != null) 'serverUri': serverUri,
         // ignore: use_null_aware_elements
         if (token != null) 'token': token,
+        // ignore: use_null_aware_elements
+        if (userId != null) 'userId': userId,
         // ignore: use_null_aware_elements
         if (enabledFolders != null) 'enabledFolders': enabledFolders,
         // ignore: use_null_aware_elements
@@ -398,5 +401,25 @@ class DeviceMediaService {
     } catch (_) {
       return const {};
     }
+  }
+
+  /// Extracts original capture timestamp (EXIF / Video metadata / MediaStore DATE_TAKEN) on Android.
+  static Future<DateTime?> getMediaTakenAt({
+    required String filePath,
+    required String fileName,
+    required bool isVideo,
+  }) async {
+    if (kIsWeb || (!Platform.isAndroid && !debugOverrideIsAndroid)) return null;
+    try {
+      final ms = await _mediaChannel.invokeMethod<int>('getMediaTakenAt', {
+        'filePath': filePath,
+        'fileName': fileName,
+        'isVideo': isVideo,
+      });
+      if (ms != null && ms > 0) {
+        return DateTime.fromMillisecondsSinceEpoch(ms);
+      }
+    } catch (_) {}
+    return null;
   }
 }

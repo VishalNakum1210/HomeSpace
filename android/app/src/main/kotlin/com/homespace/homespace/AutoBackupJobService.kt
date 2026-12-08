@@ -23,6 +23,7 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
@@ -59,6 +60,7 @@ class AutoBackupJobService : JobService() {
         const val PREFS_NAME = "homespace_backup_prefs"
         const val KEY_SERVER_URI = "server_uri"
         const val KEY_AUTH_TOKEN = "auth_token"
+        const val KEY_USER_ID = "user_id"
         const val KEY_ENABLED_FOLDERS = "enabled_folders"
         const val KEY_UPLOADED_ITEMS = "uploaded_items"
         const val KEY_IGNORED_OR_DELETED_ITEMS = "ignored_or_deleted_items"
@@ -67,9 +69,14 @@ class AutoBackupJobService : JobService() {
         const val KEY_WIFI_ONLY = "wifi_only"
         const val KEY_REQUIRE_CHARGING = "require_charging"
         const val KEY_TRUSTED_CERT_PINS = "trusted_cert_pins"
+        const val KEY_ACTIVE_CHUNK_SESSIONS = "active_chunk_sessions"
+
+        private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 20L * 1024L * 1024L
+        private const val DEFAULT_CHUNK_SIZE_BYTES = 10L * 1024L * 1024L
 
         private const val NOTIFICATION_CHANNEL_ID = "homespace_auto_backup"
         private const val NOTIFICATION_ID = 9003
+        private const val QUOTA_NOTIFICATION_ID = 9004
 
         private val executor = Executors.newSingleThreadExecutor()
 
@@ -624,24 +631,29 @@ class AutoBackupJobService : JobService() {
                     message = "Backing up ${index + 1}/${candidates.size}: ${item.filename}"
                 )
 
-                when (uploadFile(
+                val outcome = uploadFile(
                     serverUri = config.serverUri,
                     token = config.token,
                     file = item.file,
                     mimeType = item.mimeType,
-                    takenAtIso = item.takenAtIso
-                )) {
+                    takenAtIso = item.takenAtIso,
+                    itemIndex = index + 1,
+                    totalItems = candidates.size
+                )
+                when (outcome) {
                     UploadOutcome.SUCCESS -> {
                         Log.i(TAG, "Successfully uploaded ${item.filename} in background!")
                         markItemUploaded(prefs, item.filename, item.size)
                         uploadedSignatures.uploaded.add("${item.filename.lowercase()}_${item.size}")
+                        cancelQuotaNotification()
                     }
                     UploadOutcome.UNAUTHORIZED -> {
                         Log.w(TAG, "Auto-backup stopped: session expired or unauthorized (401).")
                         break
                     }
                     UploadOutcome.QUOTA_EXCEEDED -> {
-                        Log.w(TAG, "Auto-backup paused: server storage quota exceeded (413).")
+                        Log.w(TAG, "Auto-backup paused: server storage quota exceeded (413/507).")
+                        showQuotaExceededNotification(item.filename)
                         break
                     }
                     UploadOutcome.FAILED -> {
@@ -718,7 +730,346 @@ class AutoBackupJobService : JobService() {
         return sslContext.socketFactory
     }
 
+    private fun openAuthorizedConnection(
+        url: URL,
+        token: String,
+        method: String,
+        readTimeoutMs: Int = 60000
+    ): HttpURLConnection? {
+        if (url.protocol.equals("http", ignoreCase = true) && !isPrivateOrLocalHttpHost(url.host)) {
+            Log.e(TAG, "Blocked insecure cleartext HTTP upload to non-local host: ${url.host}")
+            return null
+        }
+        val conn = url.openConnection() as HttpURLConnection
+        if (conn is HttpsURLConnection) {
+            val port = if (url.port != -1) url.port else 443
+            val pinnedFactory = createPinnedSslSocketFactoryIfConfigured("${url.host}:$port")
+            if (pinnedFactory != null) {
+                conn.sslSocketFactory = pinnedFactory
+            }
+        }
+        conn.requestMethod = method
+        conn.doInput = true
+        conn.useCaches = false
+        conn.connectTimeout = 30000
+        conn.readTimeout = readTimeoutMs
+        conn.setRequestProperty("Connection", "Keep-Alive")
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        return conn
+    }
+
+    private fun readResponseBody(conn: HttpURLConnection): String {
+        val stream = try {
+            if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        } catch (_: Exception) {
+            conn.errorStream
+        } ?: return ""
+        return try {
+            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun chunkSessionKey(prefs: SharedPreferences, file: File): String {
+        val userId = prefs.getString(KEY_USER_ID, "") ?: ""
+        return "$userId:${file.name.lowercase(Locale.US)}_${file.length()}"
+    }
+
+    private fun getSavedChunkUploadId(prefs: SharedPreferences, sessionKey: String): String? {
+        val raw = prefs.getString(KEY_ACTIVE_CHUNK_SESSIONS, null) ?: return null
+        return try {
+            val id = JSONObject(raw).optString(sessionKey, "")
+            id.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveChunkUploadId(prefs: SharedPreferences, sessionKey: String, uploadId: String?) {
+        val obj = try {
+            val raw = prefs.getString(KEY_ACTIVE_CHUNK_SESSIONS, null)
+            if (raw.isNullOrEmpty()) JSONObject() else JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        if (uploadId.isNullOrEmpty()) {
+            obj.remove(sessionKey)
+        } else {
+            obj.put(sessionKey, uploadId)
+        }
+        prefs.edit().putString(KEY_ACTIVE_CHUNK_SESSIONS, obj.toString()).apply()
+    }
+
     private fun uploadFile(
+        serverUri: String,
+        token: String,
+        file: File,
+        mimeType: String,
+        takenAtIso: String,
+        itemIndex: Int,
+        totalItems: Int
+    ): UploadOutcome {
+        return if (file.length() > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+            uploadFileChunked(
+                serverUri = serverUri,
+                token = token,
+                file = file,
+                mimeType = mimeType,
+                takenAtIso = takenAtIso,
+                itemIndex = itemIndex,
+                totalItems = totalItems
+            )
+        } else {
+            uploadFileSingle(
+                serverUri = serverUri,
+                token = token,
+                file = file,
+                mimeType = mimeType,
+                takenAtIso = takenAtIso
+            )
+        }
+    }
+
+    private fun uploadFileChunked(
+        serverUri: String,
+        token: String,
+        file: File,
+        mimeType: String,
+        takenAtIso: String,
+        itemIndex: Int,
+        totalItems: Int
+    ): UploadOutcome {
+        val base = if (serverUri.endsWith("/")) serverUri else "$serverUri/"
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val sessionKey = chunkSessionKey(prefs, file)
+        val totalSize = file.length()
+
+        var uploadId = getSavedChunkUploadId(prefs, sessionKey)
+        var offset = 0L
+        var chunkSize = DEFAULT_CHUNK_SIZE_BYTES
+
+        // 1. Resume existing chunked upload session if present
+        if (uploadId != null) {
+            var statusConn: HttpURLConnection? = null
+            try {
+                statusConn = openAuthorizedConnection(
+                    url = URL("${base}api/media/upload/$uploadId"),
+                    token = token,
+                    method = "GET",
+                    readTimeoutMs = 20000
+                ) ?: return UploadOutcome.FAILED
+
+                val code = statusConn.responseCode
+                val body = readResponseBody(statusConn)
+                when (code) {
+                    200 -> {
+                        val json = JSONObject(body)
+                        offset = json.optLong("bytesReceived", 0L).coerceIn(0L, totalSize)
+                        val serverChunk = json.optLong("chunkSize", DEFAULT_CHUNK_SIZE_BYTES)
+                        if (serverChunk > 0L) chunkSize = serverChunk
+                    }
+                    401 -> return UploadOutcome.UNAUTHORIZED
+                    403, 404, 410 -> {
+                        saveChunkUploadId(prefs, sessionKey, null)
+                        uploadId = null
+                    }
+                    else -> return UploadOutcome.FAILED
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Chunk resume status check failed for ${file.name}: ${e.message}")
+                return UploadOutcome.FAILED
+            } finally {
+                statusConn?.disconnect()
+            }
+        }
+
+        // 2. Initialize a new chunked upload session (checks user quota upfront with 0 bytes transferred)
+        if (uploadId == null) {
+            var initConn: HttpURLConnection? = null
+            try {
+                initConn = openAuthorizedConnection(
+                    url = URL("${base}api/media/upload/init"),
+                    token = token,
+                    method = "POST",
+                    readTimeoutMs = 20000
+                ) ?: return UploadOutcome.FAILED
+
+                initConn.doOutput = true
+                initConn.setRequestProperty("Accept", "application/json")
+                initConn.setRequestProperty("Content-Type", "application/json")
+
+                val payload = JSONObject().apply {
+                    put("filename", file.name)
+                    put("mimeType", mimeType)
+                    put("totalBytes", totalSize)
+                    put("takenAt", takenAtIso)
+                }.toString().toByteArray(Charsets.UTF_8)
+
+                initConn.setFixedLengthStreamingMode(payload.size)
+                initConn.outputStream.use { it.write(payload) }
+
+                val code = initConn.responseCode
+                val body = readResponseBody(initConn)
+                when (code) {
+                    200, 201 -> {
+                        val json = JSONObject(body)
+                        uploadId = json.getString("uploadId")
+                        offset = json.optLong("bytesReceived", 0L).coerceIn(0L, totalSize)
+                        val serverChunk = json.optLong("chunkSize", DEFAULT_CHUNK_SIZE_BYTES)
+                        if (serverChunk > 0L) chunkSize = serverChunk
+                        saveChunkUploadId(prefs, sessionKey, uploadId)
+                    }
+                    401, 403 -> return UploadOutcome.UNAUTHORIZED
+                    413, 507 -> return UploadOutcome.QUOTA_EXCEEDED
+                    else -> {
+                        Log.w(TAG, "Chunk init returned HTTP $code for ${file.name}: $body")
+                        return UploadOutcome.FAILED
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Chunk init failed for ${file.name}", e)
+                return UploadOutcome.FAILED
+            } finally {
+                initConn?.disconnect()
+            }
+        }
+
+        // 3. Upload 10 MB chunks sequentially
+        val wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, false)
+        val requireCharging = prefs.getBoolean(KEY_REQUIRE_CHARGING, false)
+
+        while (offset < totalSize) {
+            if (jobAborted.get()) return UploadOutcome.FAILED
+            if (wifiOnly && !isWifiConnected(this)) return UploadOutcome.FAILED
+            if (requireCharging && !isDeviceCharging(this)) return UploadOutcome.FAILED
+
+            val pct = ((offset * 100) / totalSize).toInt().coerceIn(0, 99)
+            updateNotification(
+                title = "HomeSpace Auto-backup",
+                message = "Backing up $itemIndex/$totalItems: ${file.name} ($pct%)"
+            )
+
+            val end = minOf(offset + chunkSize, totalSize)
+            val chunkLen = end - offset
+            var chunkConn: HttpURLConnection? = null
+            try {
+                chunkConn = openAuthorizedConnection(
+                    url = URL("${base}api/media/upload/$uploadId/chunk?offset=$offset"),
+                    token = token,
+                    method = "PUT",
+                    readTimeoutMs = 120000
+                ) ?: return UploadOutcome.FAILED
+
+                chunkConn.doOutput = true
+                chunkConn.setRequestProperty("Accept", "application/json")
+                chunkConn.setRequestProperty("Content-Type", "application/octet-stream")
+                chunkConn.setRequestProperty("x-upload-offset", offset.toString())
+                chunkConn.setFixedLengthStreamingMode(chunkLen)
+
+                chunkConn.outputStream.use { os ->
+                    RandomAccessFile(file, "r").use { raf ->
+                        raf.seek(offset)
+                        val buffer = ByteArray(65536)
+                        var remaining = chunkLen
+                        while (remaining > 0) {
+                            if (jobAborted.get()) return UploadOutcome.FAILED
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val read = raf.read(buffer, 0, toRead)
+                            if (read == -1) break
+                            os.write(buffer, 0, read)
+                            remaining -= read
+                        }
+                        os.flush()
+                    }
+                }
+
+                val code = chunkConn.responseCode
+                val body = readResponseBody(chunkConn)
+                when (code) {
+                    200, 201 -> {
+                        val json = if (body.isNotEmpty()) JSONObject(body) else null
+                        offset = json?.optLong("bytesReceived", end)?.coerceIn(offset, totalSize) ?: end
+                    }
+                    409 -> {
+                        val errObj = if (body.isNotEmpty()) JSONObject(body).optJSONObject("error") else null
+                        val serverReceived = errObj?.optLong("bytesReceived", -1L) ?: -1L
+                        if (serverReceived in 0L..totalSize) {
+                            offset = serverReceived
+                        } else {
+                            return UploadOutcome.FAILED
+                        }
+                    }
+                    401 -> return UploadOutcome.UNAUTHORIZED
+                    403, 404, 410 -> {
+                        saveChunkUploadId(prefs, sessionKey, null)
+                        return if (code == 403) UploadOutcome.UNAUTHORIZED else UploadOutcome.FAILED
+                    }
+                    413, 507 -> return UploadOutcome.QUOTA_EXCEEDED
+                    else -> {
+                        Log.w(TAG, "Chunk upload returned HTTP $code for ${file.name}: $body")
+                        return UploadOutcome.FAILED
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Chunk upload failed at offset=$offset for ${file.name}", e)
+                return UploadOutcome.FAILED
+            } finally {
+                chunkConn?.disconnect()
+            }
+        }
+
+        // 4. Complete and commit the uploaded video into the user's library
+        var completeConn: HttpURLConnection? = null
+        return try {
+            completeConn = openAuthorizedConnection(
+                url = URL("${base}api/media/upload/$uploadId/complete"),
+                token = token,
+                method = "POST",
+                readTimeoutMs = 120000
+            ) ?: return UploadOutcome.FAILED
+
+            completeConn.doOutput = true
+            completeConn.setRequestProperty("Accept", "application/json")
+            completeConn.setRequestProperty("Content-Type", "application/json")
+            val emptyJson = "{}".toByteArray(Charsets.UTF_8)
+            completeConn.setFixedLengthStreamingMode(emptyJson.size)
+            completeConn.outputStream.use { it.write(emptyJson) }
+
+            val code = completeConn.responseCode
+            val body = readResponseBody(completeConn)
+            when (code) {
+                in 200..299 -> {
+                    saveChunkUploadId(prefs, sessionKey, null)
+                    UploadOutcome.SUCCESS
+                }
+                401, 403 -> {
+                    saveChunkUploadId(prefs, sessionKey, null)
+                    UploadOutcome.UNAUTHORIZED
+                }
+                413, 507 -> {
+                    saveChunkUploadId(prefs, sessionKey, null)
+                    UploadOutcome.QUOTA_EXCEEDED
+                }
+                400, 404, 410 -> {
+                    saveChunkUploadId(prefs, sessionKey, null)
+                    Log.w(TAG, "Chunk complete returned HTTP $code for ${file.name}: $body")
+                    UploadOutcome.FAILED
+                }
+                else -> {
+                    Log.w(TAG, "Chunk complete returned HTTP $code for ${file.name}: $body")
+                    UploadOutcome.FAILED
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Chunk complete failed for ${file.name}", e)
+            UploadOutcome.FAILED
+        } finally {
+            completeConn?.disconnect()
+        }
+    }
+
+    private fun uploadFileSingle(
         serverUri: String,
         token: String,
         file: File,
@@ -734,29 +1085,15 @@ class AutoBackupJobService : JobService() {
             val base = if (serverUri.endsWith("/")) serverUri else "$serverUri/"
             val encodedTakenAt = URLEncoder.encode(takenAtIso, "UTF-8")
             val url = URL("${base}api/media/upload?takenAt=$encodedTakenAt")
-            if (url.protocol.equals("http", ignoreCase = true) && !isPrivateOrLocalHttpHost(url.host)) {
-                Log.e(TAG, "Blocked insecure cleartext HTTP upload to non-local host: ${url.host}")
-                return UploadOutcome.FAILED
-            }
-            conn = url.openConnection() as HttpURLConnection
-
-            if (conn is HttpsURLConnection) {
-                val port = if (url.port != -1) url.port else 443
-                val pinnedFactory = createPinnedSslSocketFactoryIfConfigured("${url.host}:$port")
-                if (pinnedFactory != null) {
-                    conn.sslSocketFactory = pinnedFactory
-                }
-            }
+            conn = openAuthorizedConnection(
+                url = url,
+                token = token,
+                method = "POST",
+                readTimeoutMs = 1800000
+            ) ?: return UploadOutcome.FAILED
 
             val safeFilename = file.name.replace("\"", "_").replace("\r", "").replace("\n", "")
-            conn.requestMethod = "POST"
-            conn.doInput = true
             conn.doOutput = true
-            conn.useCaches = false
-            conn.connectTimeout = 30000
-            conn.readTimeout = 1800000 // 30 minutes for large videos
-            conn.setRequestProperty("Connection", "Keep-Alive")
-            conn.setRequestProperty("Authorization", "Bearer $token")
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.setRequestProperty("x-taken-at", takenAtIso)
 
@@ -792,39 +1129,46 @@ class AutoBackupJobService : JobService() {
             return when (val responseCode = conn.responseCode) {
                 in 200..299 -> UploadOutcome.SUCCESS
                 401, 403 -> UploadOutcome.UNAUTHORIZED
-                413 -> UploadOutcome.QUOTA_EXCEEDED
+                413, 507 -> UploadOutcome.QUOTA_EXCEEDED
                 else -> {
                     Log.w(TAG, "Upload returned HTTP $responseCode for ${file.name}")
                     UploadOutcome.FAILED
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "uploadFile failed for ${file.name}", e)
+            Log.e(TAG, "uploadFileSingle failed for ${file.name}", e)
             return UploadOutcome.FAILED
         } finally {
             conn?.disconnect()
         }
     }
 
+    private fun ensureNotificationChannel(notificationManager: NotificationManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                "HomeSpace Auto-backup",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Shows progress during background photo upload"
+            }
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun updateNotification(title: String, message: String) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                return
-            }
+            if (!canPostNotifications()) return
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
-                    NOTIFICATION_CHANNEL_ID,
-                    "HomeSpace Auto-backup",
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = "Shows progress during background photo upload"
-                }
-                notificationManager.createNotificationChannel(channel)
-            }
+            ensureNotificationChannel(notificationManager)
 
             val notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
@@ -842,6 +1186,37 @@ class AutoBackupJobService : JobService() {
         try {
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             notificationManager.cancel(NOTIFICATION_ID)
+        } catch (_: Exception) {}
+    }
+
+    private fun showQuotaExceededNotification(filename: String) {
+        try {
+            if (!canPostNotifications()) return
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            ensureNotificationChannel(notificationManager)
+
+            val notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("HomeSpace backup paused")
+                .setContentText("Server storage is full. Could not back up $filename.")
+                .setStyle(
+                    NotificationCompat.BigTextStyle().bigText(
+                        "Server storage is full, so background backup for $filename was paused. Free up space or increase your storage quota."
+                    )
+                )
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .build()
+
+            notificationManager.notify(QUOTA_NOTIFICATION_ID, notification)
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelQuotaNotification() {
+        try {
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            notificationManager.cancel(QUOTA_NOTIFICATION_ID)
         } catch (_: Exception) {}
     }
 }

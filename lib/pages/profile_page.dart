@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../application/account_status.dart';
+import '../application/auto_backup_service.dart';
 import '../application/frontend_session.dart';
 import '../application/home_scope.dart';
 import '../design/album_widgets.dart';
@@ -124,10 +126,43 @@ class ProfilePage extends StatelessWidget {
                             ],
                           ),
                           const SizedBox(height: 4),
-                          Text(
-                            'Your family. Your memories. Your space.',
-                            textAlign: TextAlign.center,
-                            style: text.bodyMedium,
+                          Builder(
+                            builder: (context) {
+                              final session = FrontendSessionScope.maybeOf(context);
+                              final email = session?.userEmail;
+                              return Column(
+                                children: [
+                                  if (email != null && email.isNotEmpty) ...[
+                                    Text(
+                                      email,
+                                      textAlign: TextAlign.center,
+                                      style: text.bodySmall?.copyWith(
+                                        color: style.muted,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                  ],
+                                  if (session != null)
+                                    ListenableBuilder(
+                                      listenable: Listenable.merge([
+                                        session,
+                                        repository.connection,
+                                      ]),
+                                      builder: (context, _) => _AccountModeChip(
+                                        session: session,
+                                        repository: repository,
+                                      ),
+                                    ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    'Your family. Your memories. Your space.',
+                                    textAlign: TextAlign.center,
+                                    style: text.bodyMedium,
+                                  ),
+                                ],
+                              );
+                            },
                           ),
                           const SizedBox(height: 14),
                           Row(
@@ -168,8 +203,9 @@ class ProfilePage extends StatelessWidget {
                       repository: repository,
                     ),
                     const SizedBox(height: 14),
-                    // Options sorted by user frequency:
-                    // 1. Appearance (Theme Light / Dark)
+                    // 1. Auto-backup (Directly after Storage card)
+                    const _AutoBackupSettingRow(),
+                    // 2. Appearance (Theme Light / Dark)
                     _SettingRow(
                       settingKey: const ValueKey('appearance-setting'),
                       icon: Icons.palette_outlined,
@@ -178,15 +214,6 @@ class ProfilePage extends StatelessWidget {
                       tone: const Color(0xFFFF9600),
                       onTap: () =>
                           openSpacePage<void>(context, const AppearancePage()),
-                    ),
-                    // 2. About HomeSpace (Server status, backup queue, licenses)
-                    _SettingRow(
-                      settingKey: const ValueKey('about-setting'),
-                      icon: Icons.home_rounded,
-                      title: 'About HomeSpace',
-                      subtitle: 'Server, backup, and app info',
-                      tone: const Color(0xFF58A800),
-                      onTap: () => showAbout(context),
                     ),
                     // 3. Trash (Restore or purge deleted memories)
                     _SettingRow(
@@ -213,21 +240,30 @@ class ProfilePage extends StatelessWidget {
                           AdminUsersPage(repository: repository),
                         ),
                       ),
-                    // 5. App lock & PIN (Privacy protection)
+                    // 5. App lock (Device lock & fingerprint)
                     _SettingRow(
                       settingKey: const ValueKey('app-lock-setting'),
-                      icon: Icons.lock_outline_rounded,
-                      title: 'App lock & PIN',
+                      icon: Icons.fingerprint_rounded,
+                      title: 'App lock',
                       subtitle: profile.appLockEnabled
-                          ? 'PIN lock active'
-                          : 'Off (Touch to set PIN)',
+                          ? 'Device lock & fingerprint active'
+                          : 'Off (Use phone lock or fingerprint)',
                       tone: const Color(0xFF1E88E5),
                       onTap: () => openSpacePage<void>(
                         context,
                         AppLockPage(repository: repository),
                       ),
                     ),
-                    // 6. Motion & accessibility
+                    // 6. About HomeSpace (Second-last option in Profile)
+                    _SettingRow(
+                      settingKey: const ValueKey('about-setting'),
+                      icon: Icons.home_rounded,
+                      title: 'About HomeSpace',
+                      subtitle: 'Server, upload queue, and app info',
+                      tone: const Color(0xFF58A800),
+                      onTap: () => showAbout(context),
+                    ),
+                    // 7. Motion & accessibility (Last option)
                     _SettingRow(
                       icon: Icons.accessibility_new_rounded,
                       title: 'Motion & accessibility',
@@ -399,17 +435,6 @@ class ProfilePage extends StatelessWidget {
           },
         ),
         ListTile(
-          key: const ValueKey('backup-setting'),
-          leading: const Icon(Icons.sync_rounded),
-          title: const Text('Auto-backup folders'),
-          subtitle: const Text('Camera, WhatsApp, Screenshots'),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () {
-            Navigator.pop(context);
-            openSpacePage<void>(context, const BackupSettingsPage());
-          },
-        ),
-        ListTile(
           key: const ValueKey('library-cleanup-setting'),
           leading: Icon(
             HomeScope.of(context).media.isEmpty
@@ -447,6 +472,146 @@ class ProfilePage extends StatelessWidget {
       ],
     ),
   );
+}
+
+class _AutoBackupSettingRow extends StatefulWidget {
+  const _AutoBackupSettingRow();
+
+  @override
+  State<_AutoBackupSettingRow> createState() => _AutoBackupSettingRowState();
+}
+
+class _AutoBackupSettingRowState extends State<_AutoBackupSettingRow> {
+  String _subtitle = 'Manage folders, Wi-Fi & space';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSummary();
+  }
+
+  Future<void> _loadSummary() async {
+    try {
+      final folders = await AutoBackupService.loadFolders();
+      final enabled = folders.where((f) => f.enabled).map((f) => f.name).toList();
+      if (!mounted) return;
+      setState(() {
+        _subtitle = enabled.isEmpty
+            ? 'Paused · Tap to turn on'
+            : enabled.join(', ');
+      });
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _SettingRow(
+      settingKey: const ValueKey('backup-setting'),
+      icon: Icons.sync_rounded,
+      title: 'Auto-backup',
+      subtitle: _subtitle,
+      tone: const Color(0xFF2E7D32),
+      onTap: () async {
+        await openSpacePage<void>(context, const BackupSettingsPage());
+        if (mounted) {
+          _loadSummary();
+        }
+      },
+    );
+  }
+}
+
+class _AccountModeChip extends StatefulWidget {
+  final FrontendSession session;
+  final HomeRepository repository;
+  const _AccountModeChip({required this.session, required this.repository});
+
+  @override
+  State<_AccountModeChip> createState() => _AccountModeChipState();
+}
+
+class _AccountModeChipState extends State<_AccountModeChip> {
+  bool _retrying = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = resolveAccountMode(
+      session: widget.session,
+      connectionStatus: widget.repository.connection.status,
+    );
+    final visual = accountModeVisual(
+      mode,
+      serverUri: widget.session.serverUri,
+    );
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final fg = dark ? Color.lerp(visual.color, Colors.white, 0.35)! : visual.color;
+
+    return Semantics(
+      button: mode == AccountMode.offlineCached || mode == AccountMode.localAccount,
+      label: visual.label,
+      child: InkWell(
+        key: const ValueKey('account-mode-badge'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: _retrying
+            ? null
+            : () async {
+                if (mode == AccountMode.offlineCached) {
+                  setState(() => _retrying = true);
+                  await retryServerConnection(
+                    session: widget.session,
+                    repository: widget.repository,
+                  );
+                  if (mounted) setState(() => _retrying = false);
+                } else if (mode == AccountMode.localAccount ||
+                    mode == AccountMode.connected) {
+                  await openSpacePage<void>(context, const ConnectionPage());
+                }
+              },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: visual.color.withValues(alpha: dark ? 0.22 : 0.12),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: visual.color.withValues(alpha: 0.4)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                _retrying ? Icons.sync_rounded : visual.icon,
+                size: 14,
+                color: fg,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  _retrying ? 'Reconnecting…' : visual.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: fg,
+                  ),
+                ),
+              ),
+              if (mode == AccountMode.offlineCached && !_retrying) ...[
+                const SizedBox(width: 6),
+                Text(
+                  '· Retry',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _SettingRow extends StatelessWidget {

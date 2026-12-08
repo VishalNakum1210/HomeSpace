@@ -6,9 +6,9 @@ import 'package:homespace/app.dart';
 import 'package:homespace/data/local_home_repository.dart';
 import 'package:homespace/data/snapshot_store.dart';
 import 'package:homespace/domain/models.dart';
-import 'package:homespace/domain/pin_security.dart';
 import 'package:homespace/pages/admin_users_page.dart';
 import 'package:homespace/pages/app_lock_page.dart';
+import 'package:homespace/services/app_lock_service.dart';
 import 'package:homespace/services/cache_service.dart';
 import 'package:homespace/widgets/storage_meter_card.dart';
 
@@ -135,14 +135,31 @@ void main() {
       expect(find.text('Alex'), findsNothing);
     });
 
-    testWidgets('App Lock settings toggles PIN protection and enforces PIN on open', (tester) async {
+    testWidgets('App Lock settings toggles device lock & fingerprint and enforces lock on open', (tester) async {
+      AppLockService.debugMockCapabilities = () async => const DeviceLockCapabilities(
+        isDeviceSupported: true,
+        hasBiometrics: true,
+        hasFingerprint: true,
+      );
+      var allowUnlock = true;
+      AppLockService.debugMockAuthenticate = (reason) async => allowUnlock
+          ? const DeviceLockAuthResult(success: true)
+          : const DeviceLockAuthResult(
+              success: false,
+              errorMessage: 'Fingerprint not recognized.',
+            );
+      addTearDown(() {
+        AppLockService.debugMockCapabilities = null;
+        AppLockService.debugMockAuthenticate = null;
+      });
+
       final repository = await startProfileApp(tester);
 
       // Navigate to Profile tab
       await tester.tap(find.byKey(const ValueKey('tab-profile')));
       await tester.pumpAndSettle();
 
-      // Open App Lock & Privacy directly from Profile page
+      // Open App Lock directly from Profile page
       expect(key('app-lock-setting'), findsOneWidget);
       await tester.ensureVisible(key('app-lock-setting'));
       await tester.pumpAndSettle();
@@ -150,58 +167,42 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(AppLockPage), findsOneWidget);
+      expect(find.text('Fingerprint & Screen Lock'), findsOneWidget);
       expect(key('app-lock-switch'), findsOneWidget);
 
-      // Toggle switch to enable
+      // Toggle switch to enable (verified via mock device lock/fingerprint)
       await tester.tap(key('app-lock-switch'));
       await tester.pumpAndSettle();
 
-      // Modal dialog asks for 4-digit PIN
-      expect(find.text('Set 4-Digit PIN'), findsOneWidget);
-      await tester.enterText(key('pin-input-field'), '2580');
-      await tester.enterText(key('pin-confirm-input-field'), '2580');
-      await tester.tap(key('save-pin-btn'));
-      await tester.pumpAndSettle();
-
       expect(repository.profile.appLockEnabled, isTrue);
-      expect(repository.profile.appLockPin, isNot('2580'));
-      expect(PinSecurity.verifyPin('2580', repository.profile.appLockPin), isTrue);
 
       // Pop back to main app
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
 
-      // Simulate app backgrounded and resumed
+      // Simulate app backgrounded and resumed while auth initially fails
+      allowUnlock = false;
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pumpAndSettle();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
 
-      // App lock screen is displayed
+      // App lock screen is displayed with error
       expect(key('app-lock-screen'), findsOneWidget);
       expect(find.text('HomeSpace is Locked'), findsOneWidget);
+      expect(find.text('Fingerprint not recognized.'), findsOneWidget);
 
-      // Enter incorrect PIN: 1, 1, 1, 1
-      await tester.tap(key('pin-key-1'));
-      await tester.pump();
-      await tester.tap(key('pin-key-1'));
-      await tester.pump();
-      await tester.tap(key('pin-key-1'));
-      await tester.pump();
-      await tester.tap(key('pin-key-1'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Incorrect PIN. Try again.'), findsOneWidget);
-      expect(key('app-lock-screen'), findsOneWidget);
-
-      // Enter correct PIN: 2, 5, 8, 0
-      await tester.tap(key('pin-key-2'));
-      await tester.pump();
-      await tester.tap(key('pin-key-5'));
-      await tester.pump();
-      await tester.tap(key('pin-key-8'));
-      await tester.pump();
-      await tester.tap(key('pin-key-0'));
+      // Tap unlock button after verification succeeds
+      allowUnlock = true;
+      await tester.tap(key('unlock-app-btn'));
       await tester.pumpAndSettle();
 
       // App is unlocked

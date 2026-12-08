@@ -261,3 +261,88 @@ test('REGISTRATION_OPEN=false blocks self-registration', async (t) => {
   assert.equal(res.statusCode, 403);
   assert.equal(JSON.parse(res.payload).error.code, 'REGISTRATION_DISABLED');
 });
+
+test('Admin-only storage quota expansion lifts 413 limit while non-admins receive 403', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'homespace-admin-quota-'));
+  const db = initDatabase(':memory:');
+  const config = loadConfig({ DATA_DIR: tmpDir });
+  const app = await buildApp({ db, dataDir: tmpDir, config });
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // First registered user becomes Admin
+  const regAdmin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/register',
+    payload: { email: 'adminquota@homespace.local', password: 'password123', name: 'Admin' },
+  });
+  const regMember = await app.inject({
+    method: 'POST',
+    url: '/api/auth/register',
+    payload: { email: 'memberquota@homespace.local', password: 'password123', name: 'Member' },
+  });
+  const admin = JSON.parse(regAdmin.payload);
+  const member = JSON.parse(regMember.payload);
+
+  // Set quota to 10 bytes; 30-byte upload exceeds quota
+  const shrinkRes = await app.inject({
+    method: 'PATCH',
+    url: `/api/admin/users/${member.user.id}`,
+    headers: { authorization: `Bearer ${admin.token}` },
+    payload: { storageQuotaBytes: 10 },
+  });
+  assert.equal(shrinkRes.statusCode, 200);
+  assert.equal(JSON.parse(shrinkRes.payload).user.storageQuotaBytes, 10);
+
+  // Invalid quota rejected with 400
+  const badQuota = await app.inject({
+    method: 'PATCH',
+    url: `/api/admin/users/${member.user.id}`,
+    headers: { authorization: `Bearer ${admin.token}` },
+    payload: { storageQuotaBytes: -5 },
+  });
+  assert.equal(badQuota.statusCode, 400);
+  assert.equal(JSON.parse(badQuota.payload).error.code, 'INVALID_QUOTA');
+
+  // Non-admin member cannot raise their own storage quota
+  const nonAdminAttempt = await app.inject({
+    method: 'PATCH',
+    url: `/api/admin/users/${member.user.id}`,
+    headers: { authorization: `Bearer ${member.token}` },
+    payload: { storageQuotaBytes: 1024 * 1024 * 1024 },
+  });
+  assert.equal(nonAdminAttempt.statusCode, 403);
+
+  // Upload fails with 413 QUOTA_EXCEEDED while quota is 10 bytes
+  const samplePayload = Buffer.from('0123456789abcdefghij0123456789'); // 30 bytes
+  const mpBlocked = buildMultipart('blocked.jpg', samplePayload);
+  const uploadBlocked = await app.inject({
+    method: 'POST',
+    url: '/api/media/upload',
+    headers: { authorization: `Bearer ${member.token}`, 'content-type': mpBlocked.contentType },
+    payload: mpBlocked.payload,
+  });
+  assert.equal(uploadBlocked.statusCode, 413);
+  assert.equal(JSON.parse(uploadBlocked.payload).error.code, 'QUOTA_EXCEEDED');
+
+  // Admin adds storage (10 MB) to member; retry succeeds
+  const expandRes = await app.inject({
+    method: 'PATCH',
+    url: `/api/admin/users/${member.user.id}`,
+    headers: { authorization: `Bearer ${admin.token}` },
+    payload: { storageQuotaBytes: 10 * 1024 * 1024 },
+  });
+  assert.equal(expandRes.statusCode, 200);
+  assert.equal(JSON.parse(expandRes.payload).user.storageQuotaBytes, 10 * 1024 * 1024);
+
+  const mpAllowed = buildMultipart('allowed.jpg', samplePayload);
+  const uploadAllowed = await app.inject({
+    method: 'POST',
+    url: '/api/media/upload',
+    headers: { authorization: `Bearer ${member.token}`, 'content-type': mpAllowed.contentType },
+    payload: mpAllowed.payload,
+  });
+  assert.equal(uploadAllowed.statusCode, 201);
+});

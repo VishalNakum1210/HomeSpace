@@ -16,6 +16,8 @@ import 'pages/collections_page.dart';
 import 'pages/photos_page.dart';
 import 'pages/profile_page.dart';
 import 'pages/splash_page.dart';
+import 'pages/update_app_page.dart';
+import 'services/app_update_service.dart';
 import 'widgets/app_lock_overlay.dart';
 
 class HomeSpaceApp extends StatefulWidget {
@@ -40,8 +42,9 @@ class _HomeSpaceAppState extends State<HomeSpaceApp> {
   bool photoFocused = false;
   late Appearance _appearance;
   late bool _ready;
-  String? _bootError;
+  late String? _bootError;
   late bool _bootstrapped;
+  bool _checkedForUpdate = false;
 
   @override
   void initState() {
@@ -55,6 +58,26 @@ class _HomeSpaceAppState extends State<HomeSpaceApp> {
     unawaited(widget.repository.initialize());
     widget.repository.addListener(_repositoryChanged);
     widget.session?.addListener(sessionChanged);
+    if (!isTest) {
+      unawaited(AppUpdateService.cleanupStaleApk());
+      if (_bootstrapped) {
+        _scheduleUpdateCheck();
+      }
+    }
+  }
+
+  void _scheduleUpdateCheck() {
+    if (_checkedForUpdate) return;
+    _checkedForUpdate = true;
+    unawaited(() async {
+      final info = await AppUpdateService.checkForUpdate();
+      if (!mounted || info == null || !info.isUpdateAvailable) return;
+      navigatorKey.currentState?.push(
+        MaterialPageRoute<void>(
+          builder: (_) => UpdateAppPage(info: info),
+        ),
+      );
+    }());
   }
 
   void _repositoryChanged() {
@@ -130,6 +153,7 @@ class _HomeSpaceAppState extends State<HomeSpaceApp> {
                 onInitialized: () {
                   if (mounted) {
                     setState(() => _bootstrapped = true);
+                    _scheduleUpdateCheck();
                   }
                 },
               )

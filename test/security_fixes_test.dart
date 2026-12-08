@@ -15,9 +15,12 @@ import 'package:homespace/data/tls_trust.dart';
 import 'package:homespace/design/space_theme.dart';
 import 'package:homespace/domain/models.dart';
 import 'package:homespace/domain/pin_security.dart';
+import 'package:homespace/domain/repositories.dart';
+import 'package:homespace/pages/admin_users_page.dart';
 import 'package:homespace/pages/app_lock_page.dart';
 import 'package:homespace/pages/auth_page.dart';
 import 'package:homespace/pages/trash_page.dart';
+import 'package:homespace/services/app_lock_service.dart';
 import 'package:homespace/services/cache_service.dart';
 
 class _OrphanTrashRepository extends LocalHomeRepository {
@@ -352,16 +355,28 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('AppLockPage stores salted hashed PIN and requires current PIN to disable or change', (tester) async {
+    testWidgets('AppLockPage requires device authentication to enable or disable and handles unsupported devices', (tester) async {
+      var deviceSupported = false;
+      var authSuccess = false;
+      AppLockService.debugMockCapabilities = () async => DeviceLockCapabilities(
+        isDeviceSupported: deviceSupported,
+        hasBiometrics: false,
+        hasFingerprint: false,
+      );
+      AppLockService.debugMockAuthenticate = (reason) async => authSuccess
+          ? const DeviceLockAuthResult(success: true)
+          : const DeviceLockAuthResult(
+              success: false,
+              errorMessage: 'Device lock verification failed.',
+            );
+      addTearDown(() {
+        AppLockService.debugMockCapabilities = null;
+        AppLockService.debugMockAuthenticate = null;
+      });
+
       final repo = LocalHomeRepository(store: MemorySnapshotStore());
       addTearDown(repo.dispose);
       await repo.initialize();
-      await repo.setAppLock(enabled: true, pin: '4242');
-
-      expect(repo.profile.appLockEnabled, isTrue);
-      expect(PinSecurity.isHashed(repo.profile.appLockPin), isTrue);
-      expect(repo.profile.appLockPin, isNot('4242'));
-      expect(PinSecurity.verifyPin('4242', repo.profile.appLockPin), isTrue);
 
       await tester.pumpWidget(
         HomeScope(
@@ -374,31 +389,109 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Changing PIN requires verifying current PIN first
-      await tester.tap(find.byKey(const ValueKey('change-pin-btn')));
-      await tester.pumpAndSettle();
-      expect(find.text('Verify Current PIN'), findsOneWidget);
-
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
-
-      // Disabling App Lock prompts current PIN verification
+      // Unsupported device cannot enable app lock
+      expect(find.text('No Device Screen Lock Set'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('app-lock-switch')));
       await tester.pumpAndSettle();
-      expect(find.text('Verify PIN to Disable'), findsOneWidget);
+      expect(repo.profile.appLockEnabled, isFalse);
 
-      // Wrong PIN stays locked and reports error
-      await tester.enterText(find.byKey(const ValueKey('verify-current-pin-field')), '0000');
-      await tester.tap(find.byKey(const ValueKey('verify-pin-submit-btn')));
+      // Re-mount with device screen lock enabled
+      deviceSupported = true;
+      await tester.pumpWidget(
+        HomeScope(
+          repository: repo,
+          child: MaterialApp(
+            theme: spaceTheme(Brightness.light, SpacePage.profile),
+            home: AppLockPage(key: UniqueKey(), repository: repo),
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('Incorrect PIN'), findsOneWidget);
-      expect(repo.profile.appLockEnabled, isTrue);
+      expect(find.text('Device Screen Lock'), findsOneWidget);
 
-      // Correct PIN unlocks disable action
-      await tester.enterText(find.byKey(const ValueKey('verify-current-pin-field')), '4242');
-      await tester.tap(find.byKey(const ValueKey('verify-pin-submit-btn')));
+      // Failed verification keeps App Lock off
+      authSuccess = false;
+      await tester.tap(find.byKey(const ValueKey('app-lock-switch')));
       await tester.pumpAndSettle();
       expect(repo.profile.appLockEnabled, isFalse);
+
+      // Successful verification enables App Lock
+      authSuccess = true;
+      await tester.tap(find.byKey(const ValueKey('app-lock-switch')));
+      await tester.pumpAndSettle();
+      expect(repo.profile.appLockEnabled, isTrue);
+
+      // Failed verification keeps App Lock enabled when trying to turn off
+      authSuccess = false;
+      await tester.tap(find.byKey(const ValueKey('app-lock-switch')));
+      await tester.pumpAndSettle();
+      expect(repo.profile.appLockEnabled, isTrue);
+
+      // Successful verification disables App Lock
+      authSuccess = true;
+      await tester.tap(find.byKey(const ValueKey('app-lock-switch')));
+      await tester.pumpAndSettle();
+      expect(repo.profile.appLockEnabled, isFalse);
+    });
+
+    testWidgets('AdminUsersPage lets admin add storage and blocks non-admins', (tester) async {
+      final repo = LocalHomeRepository(store: MemorySnapshotStore());
+      addTearDown(repo.dispose);
+      await repo.initialize();
+
+      // Default demo user Maya is Admin; should see member storage controls and +10 GB quick add
+      expect(repo.profile.isAdmin, isTrue);
+
+      await tester.pumpWidget(
+        HomeScope(
+          repository: repo,
+          child: MaterialApp(
+            theme: spaceTheme(Brightness.light, SpacePage.profile),
+            home: AdminUsersPage(repository: repo),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('edit-storage-member-alex')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('edit-storage-member-alex')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Storage for Alex'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('quick-add-10gb')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('save-quota-btn')));
+      await tester.pumpAndSettle();
+
+      final accounts = await repo.getFamilyAccounts();
+      final alex = accounts.firstWhere((a) => a.id == 'member-alex');
+      expect(alex.storageQuotaBytes, 25 * 1024 * 1024 * 1024);
+
+      // Non-admin user sees access restriction and cannot call updateFamilyMemberQuota
+      await repo.initForAuthenticatedUser(
+        userId: 'member-non-admin',
+        name: 'Guest',
+        avatarTone: AvatarTone.blue,
+        isAdmin: false,
+      );
+      await expectLater(
+        () => repo.updateFamilyMemberQuota('member-alex', 50 * 1024 * 1024 * 1024),
+        throwsA(isA<LocalActionException>()),
+      );
+
+      await tester.pumpWidget(
+        HomeScope(
+          repository: repo,
+          child: MaterialApp(
+            theme: spaceTheme(Brightness.light, SpacePage.profile),
+            home: AdminUsersPage(repository: repo),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Admin access required'), findsOneWidget);
+      expect(find.byKey(const ValueKey('add-family-member-btn')), findsNothing);
     });
   });
 }

@@ -6,6 +6,10 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+if (layout.projectDirectory.file("google-services.json").asFile.exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 // Preview builds keep their existing certificate so local updates retain data.
 // Production is explicit and never falls back to the development key.
 val productionSetting = providers.environmentVariable("HOMESPACE_PRODUCTION")

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import '../domain/models.dart';
+import '../services/secure_storage_service.dart';
 import 'snapshot_codec.dart';
 
 class StoredLibrary {
@@ -34,19 +35,88 @@ class SnapshotReadException implements Exception {
 
 class FileSnapshotStore implements SnapshotStore {
   final Future<Directory> Function() directoryProvider;
+  final bool useSecureStorage;
   Future<Directory>? _directory;
-  FileSnapshotStore(this.directoryProvider);
+  String? _scope;
+  FileSnapshotStore(
+    this.directoryProvider, {
+    String? initialScope,
+    this.useSecureStorage = false,
+  }) : _scope = _sanitizeScope(initialScope);
 
-  factory FileSnapshotStore.android() => FileSnapshotStore(() async {
-    final documents = await getApplicationDocumentsDirectory();
-    return Directory('${documents.path}/homespace');
-  });
+  factory FileSnapshotStore.android({String? initialScope}) => FileSnapshotStore(
+    () async {
+      final documents = await getApplicationDocumentsDirectory();
+      return Directory('${documents.path}/homespace');
+    },
+    initialScope: initialScope,
+    useSecureStorage: true,
+  );
+
+  static String? _sanitizeScope(String? scope) {
+    if (scope == null) return null;
+    final trimmed = scope.trim();
+    if (trimmed.isEmpty || trimmed == 'local_user' || trimmed == 'member-maya') {
+      return null;
+    }
+    return trimmed.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+  }
+
+  static String _secureKeyForScope(String? safeScope) =>
+      safeScope == null ? 'snapshot_default' : 'snapshot_user_$safeScope';
+
+  String? get scope => _scope;
+
+  void setScope(String? scope) {
+    _scope = _sanitizeScope(scope);
+  }
 
   Future<Directory> get directory => _directory ??= directoryProvider();
 
-  @override
-  Future<StoredLibrary?> load() async {
-    final folder = await directory;
+  Future<Directory> _folderForScope(String? safeScope) async {
+    final base = await directory;
+    if (safeScope == null) return base;
+    return Directory('${base.path}/users/$safeScope');
+  }
+
+  Future<Directory> _activeFolder() => _folderForScope(_scope);
+
+  Future<void> _deletePlaintextSnapshots(Directory folder) async {
+    for (final name in [
+      'library.json',
+      'library.pending.json',
+      'library.backup.json',
+      'library.backup.pending.json',
+    ]) {
+      try {
+        final file = File('${folder.path}/$name');
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> deleteScope(String? scope) async {
+    final safeScope = _sanitizeScope(scope);
+    if (safeScope == null) return;
+    if (useSecureStorage && SecureStorageService.isSupported) {
+      await SecureStorageService.delete(_secureKeyForScope(safeScope));
+    }
+    try {
+      final folder = await _folderForScope(safeScope);
+      if (await folder.exists()) {
+        await folder.delete(recursive: true);
+      }
+      // Also clean up any legacy root snapshot if it belonged to this userId.
+      final rootFolder = await directory;
+      final legacy = await _loadFromFolder(rootFolder);
+      if (legacy != null &&
+          _sanitizeScope(legacy.snapshot.profile.userId) == safeScope) {
+        await _deletePlaintextSnapshots(rootFolder);
+      }
+    } catch (_) {}
+  }
+
+  Future<StoredLibrary?> _loadFromFolder(Directory folder) async {
     var invalidFileFound = false;
     for (final name in [
       'library.json',
@@ -74,9 +144,57 @@ class FileSnapshotStore implements SnapshotStore {
   }
 
   @override
+  Future<StoredLibrary?> load() async {
+    if (useSecureStorage && SecureStorageService.isSupported) {
+      final encrypted = await SecureStorageService.read(_secureKeyForScope(_scope));
+      if (encrypted != null) {
+        return StoredLibrary(SnapshotCodec.decode(encrypted));
+      }
+    }
+
+    final folder = await _activeFolder();
+    final scoped = await _loadFromFolder(folder);
+    if (scoped != null) {
+      if (useSecureStorage && SecureStorageService.isSupported) {
+        await save(scoped.snapshot);
+        await _deletePlaintextSnapshots(folder);
+      }
+      return scoped;
+    }
+
+    // Seamless upgrade: if a scoped user store does not exist yet, migrate the
+    // legacy root snapshot only when it belongs to the exact same userId.
+    if (_scope != null) {
+      final rootFolder = await directory;
+      final legacy = await _loadFromFolder(rootFolder);
+      if (legacy != null &&
+          _sanitizeScope(legacy.snapshot.profile.userId) == _scope) {
+        await save(legacy.snapshot);
+        if (useSecureStorage && SecureStorageService.isSupported) {
+          await _deletePlaintextSnapshots(rootFolder);
+        }
+        return legacy;
+      }
+    }
+    return null;
+  }
+
+  @override
   Future<void> save(LibrarySnapshot snapshot) async {
     SnapshotCodec.validate(snapshot);
-    final folder = await directory;
+    final encoded = SnapshotCodec.encode(snapshot);
+    if (useSecureStorage && SecureStorageService.isSupported) {
+      final ok = await SecureStorageService.write(
+        _secureKeyForScope(_scope),
+        encoded,
+      );
+      if (ok) {
+        await _deletePlaintextSnapshots(await _activeFolder());
+        return;
+      }
+    }
+
+    final folder = await _activeFolder();
     await folder.create(recursive: true);
     final primary = File('${folder.path}/library.json');
     final pending = File('${folder.path}/library.pending.json');
@@ -92,7 +210,7 @@ class FileSnapshotStore implements SnapshotStore {
         );
       }
     }
-    await pending.writeAsString(SnapshotCodec.encode(snapshot), flush: true);
+    await pending.writeAsString(encoded, flush: true);
     if (await primary.exists()) {
       var validPrimary = true;
       try {

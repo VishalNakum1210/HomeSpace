@@ -68,7 +68,19 @@ Future<void> tap(WidgetTester tester, Finder finder) async {
   if (finder.evaluate().isEmpty &&
       (finder.toString().contains('server-setting') ||
           finder.toString().contains('uploads-setting'))) {
+    final profileScroll = find
+        .descendant(
+          of: find.byKey(const PageStorageKey('profile-scroll')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      key('about-setting'),
+      180,
+      scrollable: profileScroll,
+    );
     await tester.ensureVisible(key('about-setting'));
+    await tester.pumpAndSettle();
     await tester.tap(key('about-setting'));
     await tester.pumpAndSettle();
   }

@@ -353,6 +353,7 @@ class UploadItem {
   final int bytesSent;
   final int totalBytes;
   final UploadPhase phase;
+  final String? errorMessage;
   const UploadItem({
     required this.id,
     required this.mediaId,
@@ -360,6 +361,7 @@ class UploadItem {
     required this.totalBytes,
     this.bytesSent = 0,
     this.phase = UploadPhase.queued,
+    this.errorMessage,
   });
   double get progress {
     if (totalBytes == 0) return 0;
@@ -371,6 +373,8 @@ class UploadItem {
     int? bytesSent,
     int? totalBytes,
     UploadPhase? phase,
+    String? errorMessage,
+    bool clearError = false,
   }) => UploadItem(
     id: id,
     mediaId: mediaId,
@@ -378,5 +382,6 @@ class UploadItem {
     totalBytes: totalBytes ?? this.totalBytes,
     bytesSent: bytesSent ?? this.bytesSent,
     phase: phase ?? this.phase,
+    errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
   );
 }

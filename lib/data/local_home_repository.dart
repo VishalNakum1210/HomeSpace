@@ -8,6 +8,7 @@ import '../domain/pin_security.dart';
 import '../domain/repositories.dart';
 import 'demo_remote_repositories.dart';
 import 'homespace_api_client.dart';
+import 'http_remote_repositories.dart';
 import 'seed_library.dart';
 import 'snapshot_codec.dart';
 import 'snapshot_store.dart';
@@ -23,6 +24,7 @@ class LocalHomeRepository extends HomeRepository {
   String? _bootError;
   String? _recoveryNotice;
   int _pendingWrites = 0;
+  int _storageVersion = 0;
   int _idCounter = 0;
   Future<void>? _initializing;
   Future<void> _tail = Future.value();
@@ -30,6 +32,8 @@ class LocalHomeRepository extends HomeRepository {
   final UploadRepository? customUploads;
   final Uri? Function()? getServerAddress;
   final String? Function()? getAuthToken;
+  final Future<void> Function(HomeSpaceAuthResult verifiedUser)? onSessionUserVerified;
+  final Future<void> Function()? onSessionTamperedOrRevoked;
   final HomeSpaceApiClient _apiClient;
   final bool _ownsApiClient;
   late final ConnectionRepository _connection = customConnection ??
@@ -44,6 +48,8 @@ class LocalHomeRepository extends HomeRepository {
     this.customUploads,
     this.getServerAddress,
     this.getAuthToken,
+    this.onSessionUserVerified,
+    this.onSessionTamperedOrRevoked,
     HomeSpaceApiClient? apiClient,
     this._scenario = DemoScenario.populated,
     this.initialAppearance = Appearance.system,
@@ -60,6 +66,8 @@ class LocalHomeRepository extends HomeRepository {
   String? get recoveryNotice => _recoveryNotice;
   @override
   int get pendingWrites => _pendingWrites;
+  @override
+  int get storageVersion => _storageVersion;
   @override
   DemoScenario get scenario => _scenario;
   @override
@@ -289,46 +297,90 @@ class LocalHomeRepository extends HomeRepository {
     Uri? serverUri,
     String? token,
   }) async {
+    final activeStore = store;
+    LibrarySnapshot? scopedSnapshot;
+    if (activeStore is FileSnapshotStore) {
+      activeStore.setScope(userId);
+      try {
+        scopedSnapshot = (await activeStore.load())?.snapshot;
+      } catch (_) {}
+    }
+
     await _commit((state) {
-      final oldUserId = state.profile.userId;
+      final sourceState = scopedSnapshot ?? state;
+      final oldUserId = sourceState.profile.userId;
+      final isPlaceholderIdentity =
+          oldUserId == 'member-maya' || oldUserId == 'local_user';
+      final switchingBetweenRealUsers =
+          scopedSnapshot == null && !isPlaceholderIdentity && oldUserId != userId;
+
+      if (switchingBetweenRealUsers) {
+        return LibrarySnapshot(
+          media: const [],
+          albums: const [],
+          favorites: const {},
+          trash: const [],
+          family: const [],
+          profile: ProfileSettings(
+            userId: userId,
+            name: name,
+            appearance: state.profile.appearance,
+            avatarTone: avatarTone,
+            isAdmin: isAdmin ?? false,
+            appLockEnabled: false,
+            appLockPin: null,
+          ),
+        );
+      }
+
       final seed = clearDemoSeed ? seedLibrary(clock()) : null;
-      final seedMediaIds = seed == null ? const <String>{} : seed.media.map((m) => m.id).toSet();
-      final seedAlbumIds = seed == null ? const <String>{} : seed.albums.map((a) => a.id).toSet();
+      final seedMediaIds =
+          seed == null ? const <String>{} : seed.media.map((m) => m.id).toSet();
+      final seedAlbumIds =
+          seed == null ? const <String>{} : seed.albums.map((a) => a.id).toSet();
 
       final baseMedia = clearDemoSeed
-          ? state.media.where((m) => !seedMediaIds.contains(m.id)).toList()
-          : state.media;
+          ? sourceState.media.where((m) => !seedMediaIds.contains(m.id)).toList()
+          : sourceState.media;
       final keptMediaIds = {for (final m in baseMedia) m.id};
 
       final baseFavorites = clearDemoSeed
-          ? state.favorites.where(keptMediaIds.contains).toSet()
-          : state.favorites;
+          ? sourceState.favorites.where(keptMediaIds.contains).toSet()
+          : sourceState.favorites;
       final baseTrash = clearDemoSeed
-          ? state.trash.where((t) => keptMediaIds.contains(t.mediaId)).toList()
-          : state.trash;
+          ? sourceState.trash.where((t) => keptMediaIds.contains(t.mediaId)).toList()
+          : sourceState.trash;
       final baseAlbums = clearDemoSeed
-          ? state.albums.where((a) => !seedAlbumIds.contains(a.id)).toList()
-          : state.albums;
+          ? sourceState.albums.where((a) => !seedAlbumIds.contains(a.id)).toList()
+          : sourceState.albums;
+
+      // Never allow the active userId to remain in family, or SnapshotCodec.validate fails.
+      final cleanedFamily = sourceState.family
+          .where((member) => member.id != userId)
+          .toList();
 
       final updatedAlbums = baseAlbums.map((album) {
         final nextMediaIds = clearDemoSeed
             ? album.mediaIds.where(keptMediaIds.contains).toList()
             : album.mediaIds;
-        final updatedMemberships = album.memberships.map((m) {
-          if (m.userId == oldUserId) {
-            return AlbumMembership(userId, m.role);
+        final updatedMemberships = <AlbumMembership>[];
+        final seenMemberIds = <String>{};
+        for (final m in album.memberships) {
+          final mappedId = m.userId == oldUserId ? userId : m.userId;
+          if (seenMemberIds.add(mappedId)) {
+            updatedMemberships.add(AlbumMembership(mappedId, m.role));
           }
-          return m;
-        }).toList();
+        }
         final updatedAddedBy = <String, String>{};
         album.addedBy.forEach((mediaId, adderId) {
           if (nextMediaIds.contains(mediaId)) {
             updatedAddedBy[mediaId] = adderId == oldUserId ? userId : adderId;
           }
         });
-        final nextCover = album.coverId != null && nextMediaIds.contains(album.coverId)
-            ? album.coverId
-            : nextMediaIds.firstOrNull;
+        final nextCover =
+            album.coverId != null && nextMediaIds.contains(album.coverId)
+                ? album.coverId
+                : nextMediaIds.firstOrNull;
         return album.copyWith(
           mediaIds: nextMediaIds,
           coverId: nextCover,
@@ -338,11 +390,12 @@ class LocalHomeRepository extends HomeRepository {
         );
       }).toList();
 
-      return state.copyWith(
+      return sourceState.copyWith(
         media: baseMedia,
         favorites: baseFavorites,
         trash: baseTrash,
-        profile: state.profile.copyWith(
+        family: cleanedFamily,
+        profile: sourceState.profile.copyWith(
           userId: userId,
           name: name,
           avatarTone: avatarTone,
@@ -351,10 +404,33 @@ class LocalHomeRepository extends HomeRepository {
         albums: updatedAlbums,
       );
     });
+    _storageVersion++;
+    _notify();
+  }
+
+  static bool _isManagedLocalMediaPath(String path) {
+    if (path.isEmpty) return false;
+    final normalized = path.replaceAll('\\', '/');
+    return normalized.contains('/homespace/local_media/');
+  }
+
+  Future<void> _cleanupUnusedManagedLocalMedia(Iterable<String> candidatePaths) async {
+    final activePaths = {for (final m in _data.media) m.asset};
+    for (final path in candidatePaths) {
+      if (!_isManagedLocalMediaPath(path)) continue;
+      if (activePaths.contains(path)) continue;
+      try {
+        final file = File(path);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
+    }
   }
 
   @override
   Future<void> clearUserData() async {
+    final removedAssets = _data.media.map((m) => m.asset).toList();
     await _commit((state) {
       return state.copyWith(
         media: [],
@@ -363,6 +439,48 @@ class LocalHomeRepository extends HomeRepository {
         trash: [],
       );
     });
+    unawaited(_cleanupUnusedManagedLocalMedia(removedAssets));
+    _storageVersion++;
+    _notify();
+  }
+
+  @override
+  Future<void> resetForLogout() async {
+    final activeStore = store;
+    final previousUserId = _data.profile.userId;
+    final removedAssets = _data.media.map((m) => m.asset).toList();
+    if (activeStore is FileSnapshotStore) {
+      activeStore.setScope(null);
+    }
+    await _commit((state) {
+      return LibrarySnapshot(
+        media: const [],
+        albums: const [],
+        favorites: const {},
+        trash: const [],
+        family: const [],
+        profile: ProfileSettings(
+          userId: 'local_user',
+          name: 'Local User',
+          appearance: state.profile.appearance,
+          avatarTone: AvatarTone.orange,
+          isAdmin: false,
+          appLockEnabled: false,
+          appLockPin: null,
+        ),
+      );
+    });
+    if (activeStore is FileSnapshotStore &&
+        !previousUserId.startsWith('local_')) {
+      await activeStore.deleteScope(previousUserId);
+      unawaited(_cleanupUnusedManagedLocalMedia(removedAssets));
+    }
+    final up = _uploads;
+    if (up is HttpUploadRepository) {
+      up.clearAll();
+    }
+    _storageVersion++;
+    _notify();
   }
 
   @override
@@ -408,6 +526,44 @@ class LocalHomeRepository extends HomeRepository {
 
     final client = apiClient ?? _apiClient;
     try {
+      // 0. Verify session token identity with /api/auth/me before syncing or displaying profile
+      try {
+        final me = await client.fetchCurrentUser(
+          baseUri: activeUri,
+          token: activeToken,
+        );
+        if (me.userId != _data.profile.userId) {
+          debugPrint(
+            'Session user mismatch detected (local=${_data.profile.userId}, server=${me.userId}). Rejecting session.',
+          );
+          await onSessionTamperedOrRevoked?.call();
+          return;
+        }
+        if (me.name != _data.profile.name ||
+            me.avatarTone != _data.profile.avatarTone ||
+            me.isAdmin != _data.profile.isAdmin) {
+          await _commit(
+            (state) => state.copyWith(
+              profile: state.profile.copyWith(
+                name: me.name.isNotEmpty ? me.name : state.profile.name,
+                avatarTone: me.avatarTone,
+                isAdmin: me.isAdmin,
+              ),
+            ),
+          );
+        }
+        await onSessionUserVerified?.call(me);
+      } on HomeSpaceServerException catch (e) {
+        if (e.statusCode == 401 || e.statusCode == 403) {
+          await onSessionTamperedOrRevoked?.call();
+          return;
+        }
+        if (e.statusCode == 0) {
+          rethrow;
+        }
+        // Ignore 404 for servers/mocks without /api/auth/me
+      }
+
       // 1. Paginate all remote active media items
       final remoteItems = <MediaItem>[];
       final remoteFavorites = <String>{};
@@ -460,6 +616,8 @@ class LocalHomeRepository extends HomeRepository {
           await client.fetchFamilyMembers(baseUri: activeUri, token: activeToken),
         );
       } catch (_) {}
+
+      final retiredManagedAssets = <String>[];
 
       await _commit((state) {
         final baseMedia = clearLocalFirst ? <MediaItem>[] : state.media;
@@ -517,7 +675,12 @@ class LocalHomeRepository extends HomeRepository {
           if (byId != null) {
             final idx = updatedMedia.indexWhere((m) => m.id == remote.id);
             if (idx != -1) {
+              final isManagedCopy = _isManagedLocalMediaPath(byId.asset);
+              if (isManagedCopy) {
+                retiredManagedAssets.add(byId.asset);
+              }
               final hasLocalAsset =
+                  !isManagedCopy &&
                   !byId.asset.startsWith('http') &&
                   !byId.asset.startsWith('assets/') &&
                   byId.asset.isNotEmpty;
@@ -536,9 +699,14 @@ class LocalHomeRepository extends HomeRepository {
             final newId = remote.id;
             final idx = updatedMedia.indexWhere((m) => m.id == oldId);
             if (idx != -1) {
+              final isManagedCopy = _isManagedLocalMediaPath(byName.asset);
+              if (isManagedCopy) {
+                retiredManagedAssets.add(byName.asset);
+              }
               updatedMedia[idx] = byName.copyWith(
                 id: newId,
                 isSynced: true,
+                asset: isManagedCopy ? remote.asset : byName.asset,
                 sizeBytes: remote.sizeBytes ?? byName.sizeBytes,
                 mimeType: remote.mimeType ?? byName.mimeType,
               );
@@ -662,8 +830,26 @@ class LocalHomeRepository extends HomeRepository {
           family: familyMap.values.toList(),
         );
       });
+      // Clean up redundant local_media duplicates after sync succeeds.
+      unawaited(_cleanupUnusedManagedLocalMedia(retiredManagedAssets));
+      _storageVersion++;
+      final conn = _connection;
+      if (conn is HttpConnectionRepository) {
+        conn.markConnected(activeUri);
+      }
+      _notify();
     } catch (e) {
       debugPrint('syncWithServer error: $e');
+      final conn = _connection;
+      if (conn is HttpConnectionRepository) {
+        final isOfflineError = e is SocketException ||
+            e is TimeoutException ||
+            e is HandshakeException ||
+            (e is HomeSpaceServerException && e.statusCode == 0);
+        if (isOfflineError) {
+          conn.markOffline(activeUri, 'Server unreachable. Showing cached library.');
+        }
+      }
     }
   }
 
@@ -798,7 +984,11 @@ class LocalHomeRepository extends HomeRepository {
       }
     }
     final totalUsed = photoBytes + videoBytes;
-    const totalQuota = 15 * 1024 * 1024 * 1024;
+    final matchingLocal = _localFamilyAccounts
+        .where((a) => a.id == profile.userId)
+        .firstOrNull;
+    final totalQuota =
+        matchingLocal?.storageQuotaBytes ?? 15 * 1024 * 1024 * 1024;
     return StorageBreakdown(
       photosBytes: photoBytes,
       videosBytes: videoBytes,
@@ -830,6 +1020,11 @@ class LocalHomeRepository extends HomeRepository {
 
   @override
   Future<List<FamilyAccount>> getFamilyAccounts() async {
+    if (!profile.isAdmin) {
+      throw const LocalActionException(
+        'Only administrators can view family accounts and quotas.',
+      );
+    }
     final activeUri = getServerAddress?.call();
     final activeToken = getAuthToken?.call();
     if (activeUri != null && activeToken != null && !activeToken.startsWith('local_')) {
@@ -850,9 +1045,14 @@ class LocalHomeRepository extends HomeRepository {
     int storageQuotaBytes = 15 * 1024 * 1024 * 1024,
     bool isAdmin = false,
   }) async {
+    if (!profile.isAdmin) {
+      throw const LocalActionException(
+        'Only administrators can add family members.',
+      );
+    }
     final activeUri = getServerAddress?.call();
     final activeToken = getAuthToken?.call();
-    if (activeUri != null && activeToken != null) {
+    if (activeUri != null && activeToken != null && !activeToken.startsWith('local_')) {
       await _apiClient.createAdminUser(
         baseUri: activeUri,
         token: activeToken,
@@ -878,10 +1078,60 @@ class LocalHomeRepository extends HomeRepository {
   }
 
   @override
-  Future<void> deleteFamilyMember(String userId) async {
+  Future<void> updateFamilyMemberQuota(
+    String userId,
+    int storageQuotaBytes,
+  ) async {
+    if (!profile.isAdmin) {
+      throw const LocalActionException(
+        'Only administrators can add or change storage limits.',
+      );
+    }
+    if (storageQuotaBytes <= 0) {
+      throw const LocalActionException(
+        'Storage limit must be greater than zero.',
+      );
+    }
     final activeUri = getServerAddress?.call();
     final activeToken = getAuthToken?.call();
-    if (activeUri != null && activeToken != null) {
+    if (activeUri != null &&
+        activeToken != null &&
+        !activeToken.startsWith('local_')) {
+      await _apiClient.updateAdminUserQuota(
+        baseUri: activeUri,
+        token: activeToken,
+        userId: userId,
+        storageQuotaBytes: storageQuotaBytes,
+      );
+    }
+    final idx = _localFamilyAccounts.indexWhere((acc) => acc.id == userId);
+    if (idx != -1) {
+      final existing = _localFamilyAccounts[idx];
+      _localFamilyAccounts[idx] = FamilyAccount(
+        id: existing.id,
+        email: existing.email,
+        name: existing.name,
+        avatarTone: existing.avatarTone,
+        isAdmin: existing.isAdmin,
+        storageQuotaBytes: storageQuotaBytes,
+        storageUsedBytes: existing.storageUsedBytes,
+        createdAt: existing.createdAt,
+      );
+    }
+    _storageVersion++;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteFamilyMember(String userId) async {
+    if (!profile.isAdmin) {
+      throw const LocalActionException(
+        'Only administrators can remove family members.',
+      );
+    }
+    final activeUri = getServerAddress?.call();
+    final activeToken = getAuthToken?.call();
+    if (activeUri != null && activeToken != null && !activeToken.startsWith('local_')) {
       await _apiClient.deleteAdminUser(
         baseUri: activeUri,
         token: activeToken,
@@ -1379,6 +1629,10 @@ class LocalHomeRepository extends HomeRepository {
       );
     });
 
+    unawaited(
+      _cleanupUnusedManagedLocalMedia(targetedItems.map((m) => m.asset)),
+    );
+
     final activeUri = getServerAddress?.call();
     final activeToken = getAuthToken?.call();
     if (activeUri != null && activeToken != null) {
@@ -1443,6 +1697,10 @@ class LocalHomeRepository extends HomeRepository {
         ],
       );
     });
+
+    unawaited(
+      _cleanupUnusedManagedLocalMedia(targetedItems.map((m) => m.asset)),
+    );
 
     final activeUri = getServerAddress?.call();
     final activeToken = getAuthToken?.call();

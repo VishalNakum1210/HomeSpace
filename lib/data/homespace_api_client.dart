@@ -400,6 +400,59 @@ class HomeSpaceApiClient {
     }
   });
 
+  // 3c. Current authenticated user profile (/api/auth/me)
+  Future<HomeSpaceAuthResult> fetchCurrentUser({
+    required Uri baseUri,
+    required String token,
+  }) => _guard(() async {
+    final url = _resolve(baseUri, 'api/auth/me');
+    final response = await _client.get(
+      url,
+      headers: _headers(token),
+    ).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) _handleError(response);
+
+    final data = jsonDecode(response.body);
+    if (data is! Map<String, dynamic> || data['user'] is! Map<String, dynamic>) {
+      throw const HomeSpaceServerException(
+        code: 'INVALID_ME_RESPONSE',
+        message: 'Unexpected response from /api/auth/me',
+        statusCode: 404,
+      );
+    }
+    final user = data['user'] as Map<String, dynamic>;
+    final userId = user['id'];
+    if (userId is! String || userId.isEmpty) {
+      throw const HomeSpaceServerException(
+        code: 'INVALID_ME_RESPONSE',
+        message: 'Missing user id from /api/auth/me',
+        statusCode: 404,
+      );
+    }
+    final storage = user['storage'] as Map<String, dynamic>?;
+    final rawTone = user['avatarTone'] as String? ?? 'orange';
+    final avatarTone = AvatarTone.values.firstWhere(
+      (t) => t.name == rawTone,
+      orElse: () => AvatarTone.orange,
+    );
+
+    return HomeSpaceAuthResult(
+      token: token,
+      userId: userId,
+      email: user['email'] as String? ?? '',
+      name: user['name'] as String? ?? '',
+      avatarTone: avatarTone,
+      isAdmin: user['isAdmin'] == true,
+      storageQuotaBytes: (storage?['quotaBytes'] as num?)?.toInt() ??
+          (user['storageQuotaBytes'] as num?)?.toInt() ??
+          0,
+      storageUsedBytes: (storage?['usedBytes'] as num?)?.toInt() ??
+          (user['storageUsedBytes'] as num?)?.toInt() ??
+          0,
+      resolvedServerUri: baseUri,
+    );
+  });
+
   MediaItem _parseMediaJson(Map<String, dynamic> m, Uri baseUri) {
     final isVideo = m['kind'] == 'video';
     final id = m['id'] as String;

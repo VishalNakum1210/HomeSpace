@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
 import '../application/auto_backup_service.dart';
 import '../application/device_media_service.dart';
 import '../domain/models.dart';
 import '../domain/repositories.dart';
 import '../domain/server_address.dart';
+import '../services/cache_service.dart';
 import 'homespace_api_client.dart';
 
 class HttpConnectionRepository extends ChangeNotifier implements ConnectionRepository {
@@ -89,6 +89,40 @@ class HttpConnectionRepository extends ChangeNotifier implements ConnectionRepos
     _status = const ConnectionStatus(
       ConnectionPhase.disconnected,
       'Disconnected from home server.',
+      isDemo: false,
+    );
+    notifyListeners();
+  }
+
+  /// Marks the server connection as online after a successful API sync.
+  void markConnected(Uri address) {
+    if (_disposed) return;
+    if (_status.phase == ConnectionPhase.connected &&
+        _status.address?.toString() == address.toString()) {
+      return;
+    }
+    _status = ConnectionStatus(
+      ConnectionPhase.connected,
+      'Connected to HomeSpace server.',
+      address: address,
+      isDemo: false,
+    );
+    notifyListeners();
+  }
+
+  /// Marks the server connection as offline when sync cannot reach the server.
+  void markOffline(Uri? address, [String? message]) {
+    if (_disposed) return;
+    final nextMessage = message ?? 'Server unreachable. Showing cached library.';
+    if (_status.phase == ConnectionPhase.offline &&
+        _status.address?.toString() == address?.toString() &&
+        _status.message == nextMessage) {
+      return;
+    }
+    _status = ConnectionStatus(
+      ConnectionPhase.offline,
+      nextMessage,
+      address: address ?? _status.address,
       isDemo: false,
     );
     notifyListeners();
@@ -216,7 +250,10 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
     final idx = _items.indexWhere((e) => e.id == item.id);
     if (idx == -1) return;
 
-    _items[idx] = item.copyWith(phase: UploadPhase.uploading);
+    _items[idx] = _items[idx].copyWith(
+      phase: UploadPhase.uploading,
+      clearError: true,
+    );
     notifyListeners();
 
     try {
@@ -309,8 +346,8 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
               fileName: task.filename,
             );
             if (localThumb != null && File(localThumb).existsSync()) {
-              final tempDir = await getTemporaryDirectory();
-              final serverThumb = File('${tempDir.path}/thumb_${mediaToSave.id}.webp');
+              final managedCacheDir = await CacheService.getManagedCacheDirectory();
+              final serverThumb = File('${managedCacheDir.path}/thumb_${mediaToSave.id}.webp');
               if (!serverThumb.existsSync()) {
                 await File(localThumb).copy(serverThumb.path);
               }
@@ -324,6 +361,7 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
                   ).catchError((_) {}),
                 );
               }
+              unawaited(CacheService.enforceCacheLimitThrottled());
             }
           }
         } catch (_) {}
@@ -344,6 +382,9 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
       }
     } catch (e, st) {
       debugPrint('HttpUploadRepository: upload failed for ${task.filename}: $e\n$st');
+      final friendlyError = e is HomeSpaceServerException
+          ? e.message
+          : 'Upload failed. Check your server connection and retry.';
       final currentIdx = _items.indexWhere((e) => e.id == item.id);
       if (currentIdx != -1) {
         final currentPhase = _items[currentIdx].phase;
@@ -351,6 +392,7 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
           _items[currentIdx] = _items[currentIdx].copyWith(
             bytesSent: _items[currentIdx].bytesSent,
             phase: UploadPhase.failed,
+            errorMessage: friendlyError,
           );
           notifyListeners();
         }
@@ -404,6 +446,7 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
       _items[idx] = _items[idx].copyWith(
         phase: UploadPhase.queued,
         bytesSent: 0,
+        clearError: true,
       );
       notifyListeners();
       final task = _taskRegistry[id];
@@ -442,6 +485,21 @@ class HttpUploadRepository extends ChangeNotifier implements UploadRepository {
     _items.removeWhere((item) =>
         item.phase == UploadPhase.completed ||
         item.phase == UploadPhase.canceled);
+    notifyListeners();
+  }
+
+  /// Cancels pending/active uploads and resets queue state on account logout.
+  void clearAll() {
+    for (final item in _items) {
+      if (item.phase == UploadPhase.uploading ||
+          item.phase == UploadPhase.queued ||
+          item.phase == UploadPhase.paused) {
+        _taskRegistry.remove(item.id)?.serverUploadId = null;
+      }
+    }
+    _pendingQueue.clear();
+    _taskRegistry.clear();
+    _items.clear();
     notifyListeners();
   }
 }

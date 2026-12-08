@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.net.Uri
@@ -18,28 +19,45 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Size
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.security.KeyStore
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     private val MEDIA_CHANNEL = "com.homespace.homespace/media_saver"
     private val PERMISSION_CHANNEL = "com.homespace.homespace/permissions"
     private val OBSERVER_CHANNEL = "com.homespace.homespace/media_observer"
     private val BACKUP_CHANNEL = "com.homespace.homespace/backup"
+    private val APP_UPDATE_CHANNEL = "com.homespace.homespace/app_update"
+    private val SECURE_STORAGE_CHANNEL = "com.homespace.homespace/secure_storage"
 
     companion object {
         private const val REQUEST_CODE_MEDIA_PERMISSION = 1001
         private const val REQUEST_CODE_DELETE_MEDIA = 1002
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val SECURE_KEY_ALIAS = "homespace_aes_gcm_v1"
+        private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
     }
 
     private val ioExecutor = Executors.newFixedThreadPool(4)
@@ -155,10 +173,13 @@ class MainActivity : FlutterActivity() {
 
                 ioExecutor.execute {
                     try {
+                        val managedCacheDir = File(cacheDir, "homespace_cache").apply {
+                            if (!exists()) mkdirs()
+                        }
                         // Check if we have an existing persistent thumbnail cached by fileName
                         if (!fileName.isNullOrEmpty()) {
                             val nameHash = sha256Hex(fileName.lowercase())
-                            val nameThumbFile = File(cacheDir, "vid_thumb_name_$nameHash.jpg")
+                            val nameThumbFile = File(managedCacheDir, "vid_thumb_name_$nameHash.jpg")
                             if (nameThumbFile.exists() && nameThumbFile.length() > 0) {
                                 mainHandler.post { result.success(nameThumbFile.absolutePath) }
                                 return@execute
@@ -216,7 +237,7 @@ class MainActivity : FlutterActivity() {
 
                         val file = resolvedFile!!
                         val cacheKey = sha256Hex("${file.absolutePath}_${file.lastModified()}_${file.length()}")
-                        val thumbFile = File(cacheDir, "vid_thumb_$cacheKey.jpg")
+                        val thumbFile = File(managedCacheDir, "vid_thumb_$cacheKey.jpg")
                         if (thumbFile.exists() && thumbFile.length() > 0) {
                             mainHandler.post { result.success(thumbFile.absolutePath) }
                             return@execute
@@ -242,17 +263,21 @@ class MainActivity : FlutterActivity() {
                         }
 
                         if (bitmap != null) {
-                            FileOutputStream(thumbFile).use { out ->
-                                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                            }
                             try {
-                                val nameHash = sha256Hex(file.name.lowercase())
-                                val nameThumbFile = File(cacheDir, "vid_thumb_name_$nameHash.jpg")
-                                FileOutputStream(nameThumbFile).use { out ->
+                                FileOutputStream(thumbFile).use { out ->
                                     bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
                                 }
-                            } catch (_: Throwable) {}
-                            mainHandler.post { result.success(thumbFile.absolutePath) }
+                                try {
+                                    val nameHash = sha256Hex(file.name.lowercase())
+                                    val nameThumbFile = File(managedCacheDir, "vid_thumb_name_$nameHash.jpg")
+                                    FileOutputStream(nameThumbFile).use { out ->
+                                        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                                    }
+                                } catch (_: Throwable) {}
+                                mainHandler.post { result.success(thumbFile.absolutePath) }
+                            } finally {
+                                try { bitmap.recycle() } catch (_: Throwable) {}
+                            }
                         } else {
                             mainHandler.post { result.success(null) }
                         }
@@ -409,6 +434,14 @@ class MainActivity : FlutterActivity() {
             } else if (call.method == "releaseWakeLock") {
                 releaseUploadWakeLock()
                 result.success(true)
+            } else if (call.method == "getMediaTakenAt") {
+                val filePath = call.argument<String>("filePath")
+                val fileName = call.argument<String>("fileName")
+                val isVideo = call.argument<Boolean>("isVideo") ?: false
+                ioExecutor.execute {
+                    val takenAtMs = extractMediaTakenAtMs(filePath, fileName, isVideo)
+                    mainHandler.post { result.success(takenAtMs) }
+                }
             } else {
                 result.notImplemented()
             }
@@ -479,6 +512,7 @@ class MainActivity : FlutterActivity() {
                 "syncBackupConfig" -> {
                     val serverUri = call.argument<String>("serverUri")
                     val token = call.argument<String>("token")
+                    val userId = call.argument<String>("userId")
                     val enabledFolders = call.argument<List<String>>("enabledFolders")
                     val backupStartTime = (call.argument<Number>("backupStartTime"))?.toLong()
                     val folderStartTimes = call.argument<Map<String, Number>>("folderStartTimes")
@@ -488,6 +522,18 @@ class MainActivity : FlutterActivity() {
 
                     val prefs = getSharedPreferences(AutoBackupJobService.PREFS_NAME, Context.MODE_PRIVATE)
                     val editor = prefs.edit()
+                    if (call.hasArgument("userId")) {
+                        val previousUserId = prefs.getString(AutoBackupJobService.KEY_USER_ID, null)
+                        if (userId.isNullOrEmpty()) {
+                            editor.remove(AutoBackupJobService.KEY_USER_ID)
+                            editor.remove(AutoBackupJobService.KEY_UPLOADED_ITEMS)
+                        } else {
+                            if (previousUserId != null && previousUserId != userId) {
+                                editor.remove(AutoBackupJobService.KEY_UPLOADED_ITEMS)
+                            }
+                            editor.putString(AutoBackupJobService.KEY_USER_ID, userId)
+                        }
+                    }
                     if (call.hasArgument("serverUri")) {
                         if (serverUri.isNullOrEmpty()) {
                             editor.remove(AutoBackupJobService.KEY_SERVER_URI)
@@ -569,6 +615,90 @@ class MainActivity : FlutterActivity() {
                 }
                 "getIgnoredOrDeletedItems" -> {
                     result.success(AutoBackupJobService.getIgnoredOrDeletedItems(this))
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // 5. Android Keystore AES-256-GCM Secure Storage Channel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SECURE_STORAGE_CHANNEL).setMethodCallHandler { call, result ->
+            val rawKey = call.argument<String>("key") ?: ""
+            val safeKey = rawKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            if (safeKey.isEmpty()) {
+                result.error("INVALID_KEY", "Secure storage key must not be empty", null)
+                return@setMethodCallHandler
+            }
+
+            when (call.method) {
+                "readSecure" -> {
+                    ioExecutor.execute {
+                        val value = readSecureEntry(safeKey)
+                        mainHandler.post { result.success(value) }
+                    }
+                }
+                "writeSecure" -> {
+                    val value = call.argument<String>("value")
+                    if (value == null) {
+                        result.error("INVALID_VALUE", "Value must not be null", null)
+                        return@setMethodCallHandler
+                    }
+                    ioExecutor.execute {
+                        val ok = writeSecureEntry(safeKey, value)
+                        mainHandler.post { result.success(ok) }
+                    }
+                }
+                "deleteSecure" -> {
+                    ioExecutor.execute {
+                        val ok = deleteSecureEntry(safeKey)
+                        mainHandler.post { result.success(ok) }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // 6. App Version & Self-Update Installer Channel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_UPDATE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getAppVersion" -> {
+                    try {
+                        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            packageManager.getPackageInfo(
+                                packageName,
+                                PackageManager.PackageInfoFlags.of(0)
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            packageManager.getPackageInfo(packageName, 0)
+                        }
+                        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            pkgInfo.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pkgInfo.versionCode.toLong()
+                        }
+                        result.success(
+                            mapOf(
+                                "versionName" to (pkgInfo.versionName ?: "0.0.0"),
+                                "versionCode" to versionCode
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.error("VERSION_ERROR", e.localizedMessage, null)
+                    }
+                }
+                "installApk" -> {
+                    val filePath = call.argument<String>("filePath")
+                    if (filePath.isNullOrEmpty() || !File(filePath).exists()) {
+                        result.error("INVALID_APK", "APK file not found", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val status = installApkFile(filePath)
+                        result.success(status)
+                    } catch (e: Exception) {
+                        result.error("INSTALL_ERROR", e.localizedMessage, null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -866,5 +996,198 @@ class MainActivity : FlutterActivity() {
         }
 
         return result
+    }
+
+    private fun getOrCreateKeystoreSecretKey(): SecretKey? {
+        return try {
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = keyStore.getKey(SECURE_KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+
+            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                SECURE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+            keyGen.init(spec)
+            keyGen.generateKey()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun secureFileForKey(safeKey: String): File {
+        val dir = File(filesDir, "homespace_sec")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$safeKey.enc")
+    }
+
+    @Synchronized
+    private fun writeSecureEntry(safeKey: String, plaintext: String): Boolean {
+        return try {
+            val key = getOrCreateKeystoreSecretKey() ?: return false
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            if (iv == null || iv.size != GCM_IV_BYTES) return false
+            val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+
+            val target = secureFileForKey(safeKey)
+            val tmp = File(target.parentFile, "$safeKey.enc.tmp")
+            FileOutputStream(tmp).use { out ->
+                out.write(iv)
+                out.write(encrypted)
+                out.fd.sync()
+            }
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Synchronized
+    private fun readSecureEntry(safeKey: String): String? {
+        return try {
+            val file = secureFileForKey(safeKey)
+            if (!file.exists()) return null
+            val allBytes = file.readBytes()
+            if (allBytes.size <= GCM_IV_BYTES) return null
+            val iv = allBytes.copyOfRange(0, GCM_IV_BYTES)
+            val ciphertext = allBytes.copyOfRange(GCM_IV_BYTES, allBytes.size)
+            val key = getOrCreateKeystoreSecretKey() ?: return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plainBytes = cipher.doFinal(ciphertext)
+            String(plainBytes, Charsets.UTF_8)
+        } catch (_: Throwable) {
+            // AEADBadTagException or tampered bytes automatically return null.
+            null
+        }
+    }
+
+    @Synchronized
+    private fun deleteSecureEntry(safeKey: String): Boolean {
+        return try {
+            val target = secureFileForKey(safeKey)
+            val tmp = File(target.parentFile, "$safeKey.enc.tmp")
+            if (tmp.exists()) tmp.delete()
+            !target.exists() || target.delete()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun parseDatePattern(raw: String, pattern: String, utc: Boolean): Long? {
+        return try {
+            val fmt = SimpleDateFormat(pattern, Locale.US)
+            fmt.isLenient = false
+            if (utc) fmt.timeZone = TimeZone.getTimeZone("UTC")
+            fmt.parse(raw.trim())?.time?.takeIf { it > 0L }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractMediaTakenAtMs(filePath: String?, fileName: String?, isVideo: Boolean): Long? {
+        if (!filePath.isNullOrEmpty()) {
+            val file = File(filePath)
+            if (file.exists()) {
+                if (!isVideo) {
+                    try {
+                        val exif = ExifInterface(filePath)
+                        val rawDate = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                            ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+                            ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+                        if (!rawDate.isNullOrBlank()) {
+                            parseDatePattern(rawDate, "yyyy:MM:dd HH:mm:ss", utc = false)?.let { return it }
+                            parseDatePattern(rawDate, "yyyy-MM-dd HH:mm:ss", utc = false)?.let { return it }
+                        }
+                    } catch (_: Throwable) {}
+                } else {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(filePath)
+                        val rawDate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+                        if (!rawDate.isNullOrBlank()) {
+                            parseDatePattern(rawDate, "yyyyMMdd'T'HHmmss.SSS'Z'", utc = true)?.let { return it }
+                            parseDatePattern(rawDate, "yyyyMMdd'T'HHmmss'Z'", utc = true)?.let { return it }
+                            parseDatePattern(rawDate, "yyyy-MM-dd'T'HH:mm:ss'Z'", utc = true)?.let { return it }
+                            parseDatePattern(rawDate, "yyyy-MM-dd HH:mm:ss", utc = false)?.let { return it }
+                            parseDatePattern(rawDate, "yyyy MM dd HH:mm:ss", utc = false)?.let { return it }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { retriever.release() } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+
+        if (!fileName.isNullOrBlank()) {
+            try {
+                val collection = if (isVideo) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                val projection = arrayOf(
+                    MediaStore.MediaColumns.DATE_TAKEN,
+                    MediaStore.MediaColumns.DATE_MODIFIED
+                )
+                contentResolver.query(
+                    collection,
+                    projection,
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+                    arrayOf(fileName),
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val takenIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+                        if (takenIdx >= 0) {
+                            val taken = cursor.getLong(takenIdx)
+                            if (taken > 0L) return taken
+                        }
+                        val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                        if (modIdx >= 0) {
+                            val modSec = cursor.getLong(modIdx)
+                            if (modSec > 0L) return modSec * 1000L
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        return null
+    }
+
+    private fun installApkFile(filePath: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(settingsIntent)
+            return "needs_permission"
+        }
+
+        val apkUri = FileProvider.getUriForFile(
+            this,
+            "$packageName.fileprovider",
+            File(filePath)
+        )
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(installIntent)
+        return "started"
     }
 }

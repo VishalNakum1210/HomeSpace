@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
+
 import '../design/space_theme.dart';
 import '../design/space_widgets.dart';
-import '../domain/pin_security.dart';
 import '../domain/repositories.dart';
+import '../services/app_lock_service.dart';
 
 class AppLockPage extends StatefulWidget {
   final HomeRepository repository;
@@ -12,85 +13,138 @@ class AppLockPage extends StatefulWidget {
   State<AppLockPage> createState() => _AppLockPageState();
 }
 
-class _AppLockPageState extends State<AppLockPage> {
+class _AppLockPageState extends State<AppLockPage> with WidgetsBindingObserver {
   late bool _enabled;
-  late bool _hasPin;
+  bool _loadingCapabilities = true;
+  bool _busy = false;
+  DeviceLockCapabilities _capabilities = const DeviceLockCapabilities(
+    isDeviceSupported: false,
+    hasBiometrics: false,
+    hasFingerprint: false,
+  );
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _enabled = widget.repository.profile.appLockEnabled;
-    final stored = widget.repository.profile.appLockPin;
-    _hasPin = stored != null && stored.isNotEmpty;
+    _refreshCapabilities();
   }
 
-  Future<bool> _verifyCurrentPin({String title = 'Verify Current PIN'}) async {
-    final storedPin = widget.repository.profile.appLockPin;
-    if (storedPin == null || storedPin.isEmpty) return true;
-    final verified = await showDialog<bool>(
-      context: context,
-      builder: (_) => _VerifyPinDialog(
-        title: title,
-        storedPin: storedPin,
-      ),
-    );
-    return verified == true;
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
-  Future<void> _promptSetPin({bool isChanging = false}) async {
-    if (isChanging && _hasPin) {
-      final ok = await _verifyCurrentPin(title: 'Verify Current PIN');
-      if (!ok || !mounted) return;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshCapabilities();
     }
+  }
 
-    final newPin = await showDialog<String>(
-      context: context,
-      builder: (_) => _SetPinDialog(isChanging: isChanging),
-    );
-    if (newPin == null || !mounted) return;
-
-    await widget.repository.setAppLock(enabled: true, pin: newPin);
+  Future<void> _refreshCapabilities() async {
+    final caps = await AppLockService.getCapabilities();
     if (!mounted) return;
     setState(() {
-      _enabled = true;
-      _hasPin = true;
+      _capabilities = caps;
+      _loadingCapabilities = false;
     });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text('App Lock PIN configured successfully.'),
-      ),
-    );
   }
 
   Future<void> _handleToggle(bool val) async {
-    if (val) {
-      if (!_hasPin) {
-        await _promptSetPin();
-      } else {
-        await widget.repository.setAppLock(
-          enabled: true,
-          pin: widget.repository.profile.appLockPin,
-        );
-        if (mounted) setState(() => _enabled = true);
-      }
-    } else {
-      if (_hasPin) {
-        final ok = await _verifyCurrentPin(title: 'Verify PIN to Disable');
-        if (!ok || !mounted) return;
-      }
-      await widget.repository.setAppLock(
-        enabled: false,
-        pin: widget.repository.profile.appLockPin,
+    if (_busy) return;
+    if (val && !_capabilities.canAuthenticate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            'Set a screen lock (PIN, pattern, password, or fingerprint) in your phone settings first.',
+          ),
+        ),
       );
-      if (mounted) setState(() => _enabled = false);
+      return;
     }
+
+    setState(() => _busy = true);
+    final authResult = await AppLockService.authenticate(
+      reason: val
+          ? 'Verify your fingerprint or screen lock to turn on App Lock'
+          : 'Verify your fingerprint or screen lock to turn off App Lock',
+    );
+    if (!mounted) return;
+    setState(() => _busy = false);
+
+    if (!authResult.success) {
+      if (!authResult.canceled && authResult.errorMessage != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(authResult.errorMessage!),
+          ),
+        );
+      }
+      return;
+    }
+
+    await widget.repository.setAppLock(enabled: val, pin: null);
+    if (!mounted) return;
+    setState(() => _enabled = val);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(
+          val
+              ? 'App Lock enabled with device security.'
+              : 'App Lock turned off.',
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final style = SpaceStyle.of(context);
+    final hasBio = _capabilities.hasBiometrics;
+    final canAuth = _capabilities.canAuthenticate;
+
+    final String securityTitle;
+    final String securitySubtitle;
+    final IconData securityIcon;
+    final Color securityTone;
+
+    if (_loadingCapabilities) {
+      securityTitle = 'Checking device security…';
+      securitySubtitle = 'Checking fingerprint and screen lock support';
+      securityIcon = Icons.security_rounded;
+      securityTone = const Color(0xFF1A73E8);
+    } else if (_capabilities.hasFingerprint) {
+      securityTitle = 'Fingerprint & Screen Lock';
+      securitySubtitle =
+          'Supports your fingerprint sensor with phone screen lock fallback';
+      securityIcon = Icons.fingerprint_rounded;
+      securityTone = const Color(0xFF1A73E8);
+    } else if (hasBio) {
+      securityTitle = 'Biometric & Screen Lock';
+      securitySubtitle =
+          'Supports device biometrics with phone screen lock fallback';
+      securityIcon = Icons.verified_user_outlined;
+      securityTone = const Color(0xFF1A73E8);
+    } else if (canAuth) {
+      securityTitle = 'Device Screen Lock';
+      securitySubtitle =
+          'Uses your phone PIN, pattern, or password to unlock HomeSpace';
+      securityIcon = Icons.screen_lock_portrait_rounded;
+      securityTone = const Color(0xFF1A73E8);
+    } else {
+      securityTitle = 'No Device Screen Lock Set';
+      securitySubtitle =
+          'Add a PIN, pattern, password, or fingerprint in your phone Settings to enable App Lock';
+      securityIcon = Icons.warning_amber_rounded;
+      securityTone = const Color(0xFFE65100);
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -111,10 +165,10 @@ class _AppLockPageState extends State<AppLockPage> {
                       width: 40,
                       height: 40,
                       decoration: BoxDecoration(
-                        color: const Color(0xFF1A73E8).withValues(alpha: 0.12),
+                        color: securityTone.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: const Icon(Icons.security_rounded, color: Color(0xFF1A73E8)),
+                      child: Icon(securityIcon, color: securityTone),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -122,11 +176,12 @@ class _AppLockPageState extends State<AppLockPage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'PIN Security',
-                            style: text.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                            securityTitle,
+                            style: text.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.bold),
                           ),
                           Text(
-                            'Protect your personal memories with a 4-digit PIN',
+                            securitySubtitle,
                             style: text.bodySmall?.copyWith(color: style.muted),
                           ),
                         ],
@@ -138,24 +193,21 @@ class _AppLockPageState extends State<AppLockPage> {
                 SwitchListTile(
                   key: const ValueKey('app-lock-switch'),
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Lock app on open', style: TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: Text(_enabled ? 'App is locked when opened' : 'App opens immediately'),
-                  value: _enabled,
-                  onChanged: _handleToggle,
-                ),
-                if (_enabled) ...[
-                  const SizedBox(height: 12),
-                  OutlinedButton.icon(
-                    key: const ValueKey('change-pin-btn'),
-                    icon: const Icon(Icons.key_rounded, size: 18),
-                    label: const Text('Change 4-Digit PIN'),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(double.infinity, 48),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    ),
-                    onPressed: () => _promptSetPin(isChanging: true),
+                  title: const Text(
+                    'Lock app on open',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                ],
+                  subtitle: Text(
+                    _enabled
+                        ? (hasBio
+                            ? 'Protected with fingerprint & device lock'
+                            : 'Protected with device screen lock')
+                        : 'App opens immediately',
+                  ),
+                  value: _enabled,
+                  onChanged:
+                      (_loadingCapabilities || _busy) ? null : _handleToggle,
+                ),
               ],
             ),
           ),
@@ -163,161 +215,12 @@ class _AppLockPageState extends State<AppLockPage> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Text(
-              'When App Lock is turned on, HomeSpace prompts for your PIN whenever the app is launched or resumed from the background.',
+              'When App Lock is turned on, HomeSpace asks for your fingerprint or phone screen lock whenever the app is opened or returned from the background.',
               style: text.bodySmall?.copyWith(color: style.muted),
             ),
           ),
         ],
       ),
-    );
-  }
-}
-
-class _SetPinDialog extends StatefulWidget {
-  final bool isChanging;
-  const _SetPinDialog({required this.isChanging});
-
-  @override
-  State<_SetPinDialog> createState() => _SetPinDialogState();
-}
-
-class _SetPinDialogState extends State<_SetPinDialog> {
-  final _pinController = TextEditingController();
-  final _confirmController = TextEditingController();
-  String? _errorText;
-
-  @override
-  void dispose() {
-    _pinController.dispose();
-    _confirmController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      title: Row(
-        children: [
-          const Icon(Icons.lock_rounded, color: Color(0xFF1A73E8)),
-          const SizedBox(width: 8),
-          Text(
-            widget.isChanging ? 'Change 4-Digit PIN' : 'Set 4-Digit PIN',
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            key: const ValueKey('pin-input-field'),
-            controller: _pinController,
-            keyboardType: TextInputType.number,
-            maxLength: 4,
-            obscureText: true,
-            decoration: const InputDecoration(
-              labelText: 'Enter 4-digit PIN',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            key: const ValueKey('pin-confirm-input-field'),
-            controller: _confirmController,
-            keyboardType: TextInputType.number,
-            maxLength: 4,
-            obscureText: true,
-            decoration: InputDecoration(
-              labelText: 'Confirm 4-digit PIN',
-              border: const OutlineInputBorder(),
-              errorText: _errorText,
-            ),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          key: const ValueKey('save-pin-btn'),
-          onPressed: () {
-            final p = _pinController.text.trim();
-            final c = _confirmController.text.trim();
-            if (p.length != 4 || int.tryParse(p) == null) {
-              setState(() => _errorText = 'PIN must be exactly 4 digits');
-              return;
-            }
-            if (p != c) {
-              setState(() => _errorText = 'PINs do not match');
-              return;
-            }
-            Navigator.pop(context, p);
-          },
-          child: const Text('Save PIN'),
-        ),
-      ],
-    );
-  }
-}
-
-class _VerifyPinDialog extends StatefulWidget {
-  final String title;
-  final String storedPin;
-  const _VerifyPinDialog({required this.title, required this.storedPin});
-
-  @override
-  State<_VerifyPinDialog> createState() => _VerifyPinDialogState();
-}
-
-class _VerifyPinDialogState extends State<_VerifyPinDialog> {
-  final _pinController = TextEditingController();
-  String? _errorText;
-
-  @override
-  void dispose() {
-    _pinController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      title: Text(widget.title, style: const TextStyle(fontWeight: FontWeight.bold)),
-      content: TextField(
-        key: const ValueKey('verify-current-pin-field'),
-        controller: _pinController,
-        keyboardType: TextInputType.number,
-        maxLength: 4,
-        obscureText: true,
-        autofocus: true,
-        decoration: InputDecoration(
-          labelText: 'Current 4-digit PIN',
-          border: const OutlineInputBorder(),
-          errorText: _errorText,
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          key: const ValueKey('verify-pin-submit-btn'),
-          onPressed: () {
-            final entered = _pinController.text.trim();
-            if (!PinSecurity.verifyPin(entered, widget.storedPin)) {
-              setState(() => _errorText = 'Incorrect PIN');
-              return;
-            }
-            Navigator.pop(context, true);
-          },
-          child: const Text('Continue'),
-        ),
-      ],
     );
   }
 }

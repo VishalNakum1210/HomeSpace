@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -190,43 +191,35 @@ class _MediaViewerState extends State<MediaViewer> {
   void initState() {
     super.initState();
     DownloadService.instance.addListener(_onDownloadChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _prefetchNeighbors(index);
-    });
   }
 
   void _onDownloadChanged() {
     if (mounted) setState(() {});
   }
 
-  void _prefetchNeighbors(int currentIndex) {
+  Future<void> _prefetchNeighbors(int currentIndex) async {
     if (!mounted || widget.mediaIds.isEmpty) return;
     try {
       final repository = HomeScope.of(context);
-      final token = FrontendSessionScope.maybeOf(context)?.authToken;
-      final authHeaders = token != null ? {'Authorization': 'Bearer $token'} : null;
-
-      // Prefetch current and adjacent photos in full resolution (Google Photos predictive pre-caching)
       final session = FrontendSessionScope.maybeOf(context);
-      final offsets = [0, 1, -1];
-      for (final offset in offsets) {
+      final serverUri = session?.serverUri;
+      final token = session?.authToken;
+      if (serverUri == null) return;
+
+      // Prefetch adjacent photos to disk one at a time AFTER the active photo finishes,
+      // sharing _inFlightDownloads so neighbor traffic never starves the active photo.
+      for (final offset in const [1, -1]) {
+        if (!mounted || index != currentIndex) return;
         final targetIndex = currentIndex + offset;
         if (targetIndex >= 0 && targetIndex < widget.mediaIds.length) {
           final id = widget.mediaIds[targetIndex];
           final item = repository.mediaById(id);
           if (item != null && item.kind == MediaKind.photo) {
-            final previewUri = resolveMediaUri(
-              asset: item.asset,
-              id: item.id,
-              serverUri: session?.serverUri,
-              endpoint: 'preview',
+            await _PhotoViewerView.prefetchToDisk(
+              item: item,
+              serverUri: serverUri,
+              token: token,
             );
-            if (previewUri != null) {
-              precacheImage(
-                NetworkImage(previewUri.toString(), headers: authHeaders),
-                context,
-              );
-            }
           }
         }
       }
@@ -278,7 +271,6 @@ class _MediaViewerState extends State<MediaViewer> {
       index = next;
       zoomed = false;
     });
-    _prefetchNeighbors(next);
   }
 
   void step(int amount) {
@@ -412,6 +404,7 @@ class _MediaViewerState extends State<MediaViewer> {
                                         item: item,
                                         zoomed: zoomed && page == index,
                                         active: page == index,
+                                        onHighResReady: () => _prefetchNeighbors(page),
                                       );
                                     },
                                   ),
@@ -857,16 +850,18 @@ class _MediaViewerState extends State<MediaViewer> {
           }
           final streamed = await client.send(req).timeout(const Duration(seconds: 30));
           if (streamed.statusCode == 200) {
-            final cacheDir = await CacheService.getManagedCacheDirectory();
+            await CacheService.cleanupShareTemp();
+            final shareDir = await CacheService.getShareTempDirectory();
             final safeTitle = (photo.title.isNotEmpty ? photo.title : '${photo.id}.jpg')
                 .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F]'), '_');
-            final tmp = File('${cacheDir.path}/share_${photo.id}_$safeTitle');
+            final tmp = File('${shareDir.path}/share_${photo.id}_$safeTitle');
             final sink = tmp.openWrite();
             await streamed.stream.pipe(sink);
             await sink.flush();
             await sink.close();
             if (await tmp.exists() && await tmp.length() > 0) {
               localPath = tmp.path;
+              unawaited(CacheService.enforceCacheLimitThrottled());
             }
           }
         } catch (_) {
@@ -1507,19 +1502,38 @@ class _PhotoViewerView extends StatefulWidget {
   final MediaItem item;
   final bool zoomed;
   final bool active;
+  final VoidCallback? onHighResReady;
   const _PhotoViewerView({
     super.key,
     required this.item,
     this.zoomed = false,
     this.active = true,
+    this.onHighResReady,
   });
 
   static void clearLocalPathCache() {
     _PhotoViewerViewState.clearLocalPathCache();
   }
 
+  static Future<void> prefetchToDisk({
+    required MediaItem item,
+    required Uri serverUri,
+    String? token,
+  }) => _PhotoViewerViewState.prefetchToDisk(
+    item: item,
+    serverUri: serverUri,
+    token: token,
+  );
+
   @override
   State<_PhotoViewerView> createState() => _PhotoViewerViewState();
+}
+
+int _viewerDecodeWidth(BuildContext context) {
+  final size = MediaQuery.maybeSizeOf(context);
+  final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+  final px = ((size?.width ?? 412) * dpr).round();
+  return px.clamp(900, 1440);
 }
 
 class _PhotoViewerViewState extends State<_PhotoViewerView> {
@@ -1545,11 +1559,25 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
   }
 
   @override
+  void dispose() {
+    final path = _resolvedPath;
+    if (path != null && !path.startsWith('assets/')) {
+      final provider = FileImage(File(path));
+      PaintingBinding.instance.imageCache.evict(provider);
+      PaintingBinding.instance.imageCache.evict(
+        ResizeImage.resizeIfNeeded(1440, null, provider),
+      );
+    }
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant _PhotoViewerView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item.id != widget.item.id ||
         oldWidget.item.asset != widget.item.asset) {
       _hasError = false;
+      _isLoading = false;
       _resolvedPath = null;
       _fallbackThumbPath = null;
       _resolvePhoto();
@@ -1572,6 +1600,124 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
     _diskPreviewCache[id] = path;
   }
 
+  static Future<void> prefetchToDisk({
+    required MediaItem item,
+    required Uri serverUri,
+    String? token,
+  }) async {
+    if (kIsWeb) return;
+    final asset = item.asset;
+    if (asset.startsWith('assets/')) return;
+    if (!asset.startsWith('http://') &&
+        !asset.startsWith('https://') &&
+        File(asset).existsSync()) {
+      return;
+    }
+    final id = item.id;
+    final previewUri = resolveMediaUri(
+      asset: asset,
+      id: id,
+      serverUri: serverUri,
+      endpoint: 'preview',
+    );
+    if (previewUri == null) return;
+    try {
+      final cacheDir = await CacheService.getManagedCacheDirectory();
+      final previewCache = File('${cacheDir.path}/preview_$id.webp');
+      if (previewCache.existsSync() && previewCache.lengthSync() > 0) {
+        _rememberDiskPreview(id, previewCache.path);
+        return;
+      }
+      await _startPreviewDownload(
+        id: id,
+        previewCache: previewCache,
+        previewUri: previewUri,
+        token: token,
+      );
+    } catch (_) {}
+  }
+
+  static Future<String?> _startPreviewDownload({
+    required String id,
+    required File previewCache,
+    File? thumbCache,
+    Uri? previewUri,
+    Uri? thumbUri,
+    String? token,
+  }) {
+    final existing = _inFlightDownloads[id];
+    if (existing != null) return existing;
+
+    final future = () async {
+      final client = createHomeSpaceHttpClient();
+      try {
+        if (previewUri != null) {
+          final req = http.Request('GET', previewUri);
+          if (token != null && !token.startsWith('local_')) {
+            req.headers['Authorization'] = 'Bearer $token';
+          }
+          final streamed = await client.send(req).timeout(const Duration(seconds: 30));
+
+          if (streamed.statusCode == 200) {
+            final tempPart = File('${previewCache.path}.part');
+            final sink = tempPart.openWrite();
+            try {
+              await streamed.stream.pipe(sink).timeout(const Duration(seconds: 90));
+            } catch (_) {
+              try {
+                if (await tempPart.exists()) await tempPart.delete();
+              } catch (_) {}
+              rethrow;
+            } finally {
+              await sink.close();
+            }
+            if (await tempPart.exists() && await tempPart.length() > 0) {
+              await tempPart.rename(previewCache.path);
+              _rememberDiskPreview(id, previewCache.path);
+              unawaited(CacheService.enforceCacheLimitThrottled());
+              return previewCache.path;
+            }
+          }
+        }
+
+        if (thumbUri != null && thumbCache != null) {
+          final fallbackReq = http.Request('GET', thumbUri);
+          if (token != null && !token.startsWith('local_')) {
+            fallbackReq.headers['Authorization'] = 'Bearer $token';
+          }
+          final fallbackStreamed =
+              await client.send(fallbackReq).timeout(const Duration(seconds: 20));
+          if (fallbackStreamed.statusCode == 200) {
+            final tempPart = File('${thumbCache.path}.part');
+            final sink = tempPart.openWrite();
+            try {
+              await fallbackStreamed.stream.pipe(sink).timeout(const Duration(seconds: 30));
+            } catch (_) {
+              try {
+                if (await tempPart.exists()) await tempPart.delete();
+              } catch (_) {}
+              rethrow;
+            } finally {
+              await sink.close();
+            }
+            if (await tempPart.exists() && await tempPart.length() > 0) {
+              await tempPart.rename(thumbCache.path);
+              return 'thumb:${thumbCache.path}';
+            }
+          }
+        }
+      } catch (_) {
+        // Handled by caller.
+      } finally {
+        client.close();
+      }
+      return null;
+    }().whenComplete(() => _inFlightDownloads.remove(id));
+
+    _inFlightDownloads[id] = future;
+    return future;
+  }
+
   Future<void> _resolvePhoto() async {
     final asset = widget.item.asset;
     final title = widget.item.title.trim();
@@ -1581,6 +1727,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
     if (!kIsWeb && !asset.startsWith('http://') && !asset.startsWith('https://')) {
       if (File(asset).existsSync() && File(asset).lengthSync() > 0) {
         if (mounted) setState(() => _resolvedPath = asset);
+        if (widget.active) widget.onHighResReady?.call();
         return;
       }
     }
@@ -1593,28 +1740,23 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
 
     if (kIsWeb) return;
 
-    // 3. Search local device storage via native MediaStore for instant 0ms full-res photo
-    if (title.isNotEmpty) {
-      if (_localPathCache.containsKey(title)) {
-        final cached = _localPathCache[title];
-        if (cached != null && File(cached).existsSync() && File(cached).lengthSync() > 0) {
-          if (mounted) setState(() => _resolvedPath = cached);
-          return;
-        } else {
-          _localPathCache.remove(title);
-        }
-      }
-      final local = await DeviceMediaService.findLocalMedia(title, isVideo: false);
-      if (local != null && File(local).existsSync() && File(local).lengthSync() > 0) {
-        _rememberLocalPath(title, local);
-        if (mounted) setState(() => _resolvedPath = local);
+    // 3. Fast in-memory local path cache hit
+    if (title.isNotEmpty && _localPathCache.containsKey(title)) {
+      final cached = _localPathCache[title];
+      if (cached != null && File(cached).existsSync() && File(cached).lengthSync() > 0) {
+        if (mounted) setState(() => _resolvedPath = cached);
+        if (widget.active) widget.onHighResReady?.call();
         return;
       } else {
         _localPathCache.remove(title);
       }
     }
 
-    // 4. Check persistent disk cache (preview, full photo, or thumbnail from grid)
+    // Mark loading before the first async disk/MediaStore lookup so Frame 1 doesn't
+    // fall through into Branch 3 and start an orphaned Image.network download.
+    _isLoading = true;
+
+    // 4. Check persistent disk cache first (instant render before MediaStore query)
     try {
       final cacheDir = await CacheService.getManagedCacheDirectory();
       final previewCache = File('${cacheDir.path}/preview_$id.webp');
@@ -1626,7 +1768,13 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
           if (thumbCache.existsSync() && thumbCache.lengthSync() > 0) {
             _fallbackThumbPath = thumbCache.path;
           }
-          if (mounted) setState(() => _resolvedPath = cached);
+          if (mounted) {
+            setState(() {
+              _resolvedPath = cached;
+              _isLoading = false;
+            });
+          }
+          if (widget.active) widget.onHighResReady?.call();
           return;
         } else {
           _diskPreviewCache.remove(id);
@@ -1638,7 +1786,13 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         if (thumbCache.existsSync() && thumbCache.lengthSync() > 0) {
           _fallbackThumbPath = thumbCache.path;
         }
-        if (mounted) setState(() => _resolvedPath = previewCache.path);
+        if (mounted) {
+          setState(() {
+            _resolvedPath = previewCache.path;
+            _isLoading = false;
+          });
+        }
+        if (widget.active) widget.onHighResReady?.call();
         return;
       }
 
@@ -1647,7 +1801,23 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         if (mounted) setState(() => _fallbackThumbPath = thumbCache.path);
       }
 
-      // 5. Download preview from network & cache to disk
+      // 5. Check MediaStore for local full-res copy before downloading over network
+      if (title.isNotEmpty) {
+        final local = await DeviceMediaService.findLocalMedia(title, isVideo: false);
+        if (local != null && File(local).existsSync() && File(local).lengthSync() > 0) {
+          _rememberLocalPath(title, local);
+          if (mounted) {
+            setState(() {
+              _resolvedPath = local;
+              _isLoading = false;
+            });
+          }
+          if (widget.active) widget.onHighResReady?.call();
+          return;
+        }
+      }
+
+      // 6. Download preview from network & cache to disk (active photo gets full bandwidth)
       final session = mounted ? FrontendSessionScope.maybeOf(context) : null;
       final previewUri = resolveMediaUri(
         asset: asset,
@@ -1669,8 +1839,19 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
           previewUri: previewUri,
           thumbUri: thumbUri,
         );
+      } else if (mounted) {
+        setState(() {
+          _isLoading = false;
+          if (_resolvedPath == null && _fallbackThumbPath == null) {
+            _hasError = true;
+          }
+        });
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+    }
   }
 
   Future<void> _downloadAndCache(
@@ -1682,63 +1863,18 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
     final id = widget.item.id;
     final token = mounted ? FrontendSessionScope.maybeOf(context)?.authToken : null;
 
-    if (mounted && _resolvedPath == null && _fallbackThumbPath == null) {
+    if (mounted && _resolvedPath == null) {
       setState(() => _isLoading = true);
     }
 
-    final future = _inFlightDownloads[id] ??= () async {
-      final client = createHomeSpaceHttpClient();
-      try {
-        // Try preview first
-        if (previewUri != null) {
-          final req = http.Request('GET', previewUri);
-          if (token != null && !token.startsWith('local_')) {
-            req.headers['Authorization'] = 'Bearer $token';
-          }
-          final streamed = await client.send(req);
-
-          if (streamed.statusCode == 200) {
-            final tempPart = File('${previewCache.path}.part');
-            final sink = tempPart.openWrite();
-            await streamed.stream.pipe(sink);
-            await sink.flush();
-            await sink.close();
-            if (await tempPart.exists() && await tempPart.length() > 0) {
-              await tempPart.rename(previewCache.path);
-              _rememberDiskPreview(id, previewCache.path);
-              return previewCache.path;
-            }
-          }
-        }
-
-        // If preview returns 404/failure, fallback to thumbUri
-        if (thumbUri != null) {
-          final fallbackReq = http.Request('GET', thumbUri);
-          if (token != null && !token.startsWith('local_')) {
-            fallbackReq.headers['Authorization'] = 'Bearer $token';
-          }
-          final fallbackStreamed = await client.send(fallbackReq);
-          if (fallbackStreamed.statusCode == 200) {
-            final tempPart = File('${thumbCache.path}.part');
-            final sink = tempPart.openWrite();
-            await fallbackStreamed.stream.pipe(sink);
-            await sink.flush();
-            await sink.close();
-            if (await tempPart.exists() && await tempPart.length() > 0) {
-              await tempPart.rename(thumbCache.path);
-              return 'thumb:${thumbCache.path}';
-            }
-          }
-        }
-      } catch (_) {
-        // Handled below via empty return.
-      } finally {
-        client.close();
-      }
-      return null;
-    }().whenComplete(() => _inFlightDownloads.remove(id));
-
-    final result = await future;
+    final result = await _startPreviewDownload(
+      id: id,
+      previewCache: previewCache,
+      thumbCache: thumbCache,
+      previewUri: previewUri,
+      thumbUri: thumbUri,
+      token: token,
+    );
     if (!mounted || widget.item.id != id) return;
     if (result != null && result.startsWith('thumb:')) {
       setState(() {
@@ -1747,11 +1883,18 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         _hasError = false;
       });
     } else if (result != null) {
+      final decodeWidth = _viewerDecodeWidth(context);
+      final fileProvider = FileImage(File(result));
+      PaintingBinding.instance.imageCache.evict(fileProvider);
+      PaintingBinding.instance.imageCache.evict(
+        ResizeImage.resizeIfNeeded(decodeWidth, null, fileProvider),
+      );
       setState(() {
         _resolvedPath = result;
         _isLoading = false;
         _hasError = false;
       });
+      if (widget.active) widget.onHighResReady?.call();
     } else {
       setState(() {
         _isLoading = false;
@@ -1765,6 +1908,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
   @override
   Widget build(BuildContext context) {
     final title = widget.item.title;
+    final decodeWidth = _viewerDecodeWidth(context);
 
     // 1. Fully resolved image (local file on device or cached preview on disk)
     if (_resolvedPath != null) {
@@ -1772,97 +1916,98 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         return Image.asset(
           _resolvedPath!,
           fit: BoxFit.contain,
+          cacheWidth: decodeWidth,
           semanticLabel: title,
           errorBuilder: (_, _, _) => _buildErrorFallback(),
         );
       }
-      if (File(_resolvedPath!).existsSync()) {
-        final highResImage = Image.file(
-          File(_resolvedPath!),
-          fit: BoxFit.contain,
-          semanticLabel: title,
-          errorBuilder: (_, _, _) => _buildErrorFallback(),
-          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-            if (wasSynchronouslyLoaded) {
-              return child;
-            }
-            return AnimatedOpacity(
-              opacity: frame == null ? 0.0 : 1.0,
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeOut,
-              child: child,
+      final resolvedPath = _resolvedPath!;
+      return Image.file(
+        File(resolvedPath),
+        key: ValueKey('viewer-hires-$resolvedPath'),
+        fit: BoxFit.contain,
+        cacheWidth: decodeWidth,
+        gaplessPlayback: true,
+        semanticLabel: title,
+        errorBuilder: (_, _, _) {
+          if (!File(resolvedPath).existsSync()) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _resolvedPath != resolvedPath) return;
+              _localPathCache.remove(widget.item.title.trim());
+              setState(() => _resolvedPath = null);
+              _resolvePhoto();
+            });
+          }
+          return _buildErrorFallback();
+        },
+        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+          if (wasSynchronouslyLoaded || frame != null) {
+            return child;
+          }
+          if (_fallbackThumbPath != null && _fallbackThumbPath != resolvedPath) {
+            return Image.file(
+              File(_fallbackThumbPath!),
+              fit: BoxFit.contain,
+              cacheWidth: 480,
+              semanticLabel: title,
+              errorBuilder: (_, _, _) => const SizedBox.shrink(),
             );
-          },
-        );
-
-        // Keep the thumbnail underneath while high-res file is being read & decoded
-        // from disk to completely eliminate any black screen flash!
-        if (_fallbackThumbPath != null &&
-            _fallbackThumbPath != _resolvedPath &&
-            File(_fallbackThumbPath!).existsSync()) {
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              Image.file(
-                File(_fallbackThumbPath!),
-                fit: BoxFit.contain,
-                semanticLabel: title,
-              ),
-              highResImage,
-            ],
-          );
-        }
-
-        return highResImage;
-      } else {
-        // Local file was removed/deleted from device; clear stale cache and re-resolve
-        _resolvedPath = null;
-        _localPathCache.remove(widget.item.title.trim());
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _resolvePhoto();
-        });
-      }
+          }
+          return const SizedBox.shrink();
+        },
+      );
     }
 
     // 2. Base layer: cached thumbnail if preview is still downloading
     if (_fallbackThumbPath != null) {
-      if (File(_fallbackThumbPath!).existsSync()) {
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            Image.file(
-              File(_fallbackThumbPath!),
-              fit: BoxFit.contain,
-              semanticLabel: title,
-            ),
-            if (_isLoading)
-              Positioned(
-                bottom: 24,
-                right: 24,
-                child: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.file(
+            File(_fallbackThumbPath!),
+            fit: BoxFit.contain,
+            cacheWidth: 480,
+            semanticLabel: title,
+            errorBuilder: (_, _, _) => _buildErrorFallback(),
+          ),
+          if (_isLoading)
+            Positioned(
+              bottom: 24,
+              right: 24,
+              child: Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
                   ),
                 ),
               ),
-          ],
-        );
-      } else {
-        _fallbackThumbPath = null;
-      }
+            ),
+        ],
+      );
     }
 
-    // 3. Fallback network image if on web or if paths not yet loaded
+    // 3. Loading state while disk/local lookup is in progress (prevents Branch 4 from leaking an early Image.network call)
+    if (_isLoading) {
+      return const Center(
+        child: CircularProgressIndicator(
+          color: Color(0xFFF39C12),
+        ),
+      );
+    }
+
+    if (_hasError) {
+      return _buildErrorFallback();
+    }
+
+    // 4. Fallback network image on web or if disk cache was unavailable
     final session = FrontendSessionScope.maybeOf(context);
     final targetUri = resolveMediaUri(
       asset: widget.item.asset,
@@ -1886,6 +2031,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
             targetUri.toString(),
             headers: authHeaders,
             fit: BoxFit.contain,
+            cacheWidth: decodeWidth,
             semanticLabel: title,
             errorBuilder: (_, _, _) => _buildErrorFallback(),
             loadingBuilder: (context, child, loadingProgress) {
@@ -1902,19 +2048,6 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
             },
           ),
         ],
-      );
-    }
-
-    if (_hasError) {
-      return _buildErrorFallback();
-    }
-
-    // 4. Loading state with subtle animation
-    if (_isLoading) {
-      return const Center(
-        child: CircularProgressIndicator(
-          color: Color(0xFFF39C12),
-        ),
       );
     }
 
@@ -1995,21 +2128,34 @@ class _VideoPlayerViewState extends State<_VideoPlayerView> {
   bool _hasError = false;
   String _errorMessage = '';
   bool _showControls = true;
+  bool _isScrubbing = false;
+  Duration _scrubPosition = Duration.zero;
   String? _posterPath;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _initPlayer();
-    });
+    if (widget.active) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.active) _initPlayer();
+      });
+    }
   }
 
   @override
   void didUpdateWidget(covariant _VideoPlayerView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.active && !widget.active) {
+    if (!oldWidget.active && widget.active) {
+      if (_controller == null && !_hasError) {
+        _initPlayer();
+      }
+    } else if (oldWidget.active && !widget.active) {
       _controller?.pause();
+      _controller?.removeListener(_onControllerUpdate);
+      _controller?.dispose();
+      _controller = null;
+      _initialized = false;
+      _isScrubbing = false;
     }
   }
 
@@ -2157,9 +2303,35 @@ class _VideoPlayerViewState extends State<_VideoPlayerView> {
     });
   }
 
+  Future<void> _seekTo(Duration target) async {
+    if (_controller == null || !_initialized) return;
+    final duration = _controller!.value.duration;
+    if (duration <= Duration.zero) return;
+    final clamped = target < Duration.zero
+        ? Duration.zero
+        : (target > duration ? duration : target);
+    await _controller!.seekTo(clamped);
+  }
+
+  Future<void> _seekBy(Duration offset) async {
+    if (_controller == null || !_initialized) return;
+    final current = _isScrubbing ? _scrubPosition : _controller!.value.position;
+    await _seekTo(current + offset);
+  }
+
+  Duration _bufferedPosition() {
+    final buffered = _controller?.value.buffered;
+    if (buffered == null || buffered.isEmpty) return Duration.zero;
+    return buffered.last.end;
+  }
+
   String _formatDuration(Duration d) {
-    final minutes = d.inMinutes;
-    final seconds = d.inSeconds % 60;
+    final hours = d.inHours;
+    final minutes = d.inMinutes.remainder(60);
+    final seconds = d.inSeconds.remainder(60);
+    if (hours > 0) {
+      return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+    }
     return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 
@@ -2296,59 +2468,167 @@ class _VideoPlayerViewState extends State<_VideoPlayerView> {
               ),
             ),
           if (_showControls || !isPlaying)
-            Container(
-              decoration: const BoxDecoration(
-                color: Colors.black26,
-                shape: BoxShape.circle,
-              ),
-              child: IconButton(
-                tooltip: isPlaying ? 'Pause video' : 'Play video',
-                iconSize: 64,
-                color: Colors.white,
-                icon: Icon(
-                  isPlaying ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded,
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  decoration: const BoxDecoration(
+                    color: Colors.black38,
+                    shape: BoxShape.circle,
+                  ),
+                  child: IconButton(
+                    tooltip: 'Rewind 10 seconds',
+                    iconSize: 36,
+                    color: Colors.white,
+                    icon: const Icon(Icons.replay_10_rounded),
+                    onPressed: () => _seekBy(const Duration(seconds: -10)),
+                  ),
                 ),
-                onPressed: _togglePlayPause,
-              ),
+                const SizedBox(width: 24),
+                Container(
+                  decoration: const BoxDecoration(
+                    color: Colors.black38,
+                    shape: BoxShape.circle,
+                  ),
+                  child: IconButton(
+                    tooltip: isPlaying ? 'Pause video' : 'Play video',
+                    iconSize: 64,
+                    color: Colors.white,
+                    icon: Icon(
+                      isPlaying
+                          ? Icons.pause_circle_filled_rounded
+                          : Icons.play_circle_filled_rounded,
+                    ),
+                    onPressed: _togglePlayPause,
+                  ),
+                ),
+                const SizedBox(width: 24),
+                Container(
+                  decoration: const BoxDecoration(
+                    color: Colors.black38,
+                    shape: BoxShape.circle,
+                  ),
+                  child: IconButton(
+                    tooltip: 'Forward 10 seconds',
+                    iconSize: 36,
+                    color: Colors.white,
+                    icon: const Icon(Icons.forward_10_rounded),
+                    onPressed: () => _seekBy(const Duration(seconds: 10)),
+                  ),
+                ),
+              ],
             ),
           if (_showControls || !isPlaying)
             Positioned(
-              left: 20,
-              right: 20,
-              bottom: 20,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    VideoProgressIndicator(
-                      _controller!,
-                      allowScrubbing: true,
-                      colors: const VideoProgressColors(
-                        playedColor: Color(0xFF1677E8),
-                        bufferedColor: Colors.white24,
-                        backgroundColor: Colors.white12,
+              left: 16,
+              right: 16,
+              bottom: 16,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {},
+                onHorizontalDragStart: (_) {},
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      () {
+                        final durationMs = duration.inMilliseconds.toDouble();
+                        final maxMs = durationMs > 0 ? durationMs : 1.0;
+                        final displayPosition = _isScrubbing ? _scrubPosition : position;
+                        final currentMs = displayPosition.inMilliseconds
+                            .toDouble()
+                            .clamp(0.0, maxMs);
+                        final bufferedMs = _bufferedPosition()
+                            .inMilliseconds
+                            .toDouble()
+                            .clamp(0.0, maxMs);
+                        return SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 4,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 7,
+                            ),
+                            overlayShape: const RoundSliderOverlayShape(
+                              overlayRadius: 18,
+                            ),
+                            activeTrackColor: const Color(0xFF1677E8),
+                            secondaryActiveTrackColor: Colors.white38,
+                            inactiveTrackColor: Colors.white12,
+                            thumbColor: Colors.white,
+                            overlayColor: Colors.white24,
+                          ),
+                          child: Slider(
+                            min: 0,
+                            max: maxMs,
+                            value: currentMs,
+                            secondaryTrackValue: bufferedMs,
+                            onChangeStart: durationMs > 0
+                                ? (v) {
+                                    setState(() {
+                                      _isScrubbing = true;
+                                      _scrubPosition = Duration(
+                                        milliseconds: v.round(),
+                                      );
+                                    });
+                                  }
+                                : null,
+                            onChanged: durationMs > 0
+                                ? (v) {
+                                    setState(() {
+                                      _scrubPosition = Duration(
+                                        milliseconds: v.round(),
+                                      );
+                                    });
+                                  }
+                                : null,
+                            onChangeEnd: durationMs > 0
+                                ? (v) async {
+                                    final target = Duration(
+                                      milliseconds: v.round(),
+                                    );
+                                    await _seekTo(target);
+                                    if (mounted) {
+                                      setState(() {
+                                        _isScrubbing = false;
+                                      });
+                                    }
+                                  }
+                                : null,
+                          ),
+                        );
+                      }(),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              _formatDuration(
+                                _isScrubbing ? _scrubPosition : position,
+                              ),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            Text(
+                              _formatDuration(duration),
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          _formatDuration(position),
-                          style: const TextStyle(color: Colors.white, fontSize: 12),
-                        ),
-                        Text(
-                          _formatDuration(duration),
-                          style: const TextStyle(color: Colors.white70, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),

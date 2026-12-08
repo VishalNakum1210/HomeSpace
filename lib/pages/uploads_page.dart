@@ -378,6 +378,19 @@ class _UploadCard extends StatelessWidget {
                         fontWeight: finalizing ? FontWeight.w600 : null,
                       ),
                     ),
+                    if (item.phase == UploadPhase.failed &&
+                        item.errorMessage != null &&
+                        item.errorMessage!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        item.errorMessage!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: text.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

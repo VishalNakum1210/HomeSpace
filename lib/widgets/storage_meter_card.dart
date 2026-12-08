@@ -19,12 +19,14 @@ class _StorageMeterCardState extends State<StorageMeterCard> {
   bool _clearingCache = false;
   int _lastMediaCount = -1;
   int _lastTrashCount = -1;
+  int _lastStorageVersion = -1;
 
   @override
   void initState() {
     super.initState();
     _lastMediaCount = widget.repository.media.length;
     _lastTrashCount = widget.repository.trash.length;
+    _lastStorageVersion = widget.repository.storageVersion;
     widget.repository.addListener(_onRepositoryChanged);
     _loadStats();
   }
@@ -36,6 +38,7 @@ class _StorageMeterCardState extends State<StorageMeterCard> {
       oldWidget.repository.removeListener(_onRepositoryChanged);
       _lastMediaCount = widget.repository.media.length;
       _lastTrashCount = widget.repository.trash.length;
+      _lastStorageVersion = widget.repository.storageVersion;
       widget.repository.addListener(_onRepositoryChanged);
       _loadStats();
     }
@@ -50,10 +53,14 @@ class _StorageMeterCardState extends State<StorageMeterCard> {
   void _onRepositoryChanged() {
     final mediaCount = widget.repository.media.length;
     final trashCount = widget.repository.trash.length;
+    final storageVersion = widget.repository.storageVersion;
     if (widget.repository.pendingWrites == 0 &&
-        (mediaCount != _lastMediaCount || trashCount != _lastTrashCount)) {
+        (mediaCount != _lastMediaCount ||
+            trashCount != _lastTrashCount ||
+            storageVersion != _lastStorageVersion)) {
       _lastMediaCount = mediaCount;
       _lastTrashCount = trashCount;
+      _lastStorageVersion = storageVersion;
       _loadStats();
     }
   }

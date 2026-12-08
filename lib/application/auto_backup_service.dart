@@ -439,6 +439,7 @@ class AutoBackupService {
   static Future<void> syncConfigToNative({
     String? serverUri,
     String? token,
+    String? userId,
     Map<String, String>? trustedCertPins,
   }) async {
     try {
@@ -455,6 +456,7 @@ class AutoBackupService {
       await DeviceMediaService.syncBackupConfig(
         serverUri: serverUri,
         token: token,
+        userId: userId,
         enabledFolders: enabledIds,
         folderStartTimes: folderStartTimes,
         backupStartTime: startTime,
@@ -626,11 +628,16 @@ class AutoBackupService {
     };
 
     int queuedCount = 0;
+    int scannedCount = 0;
 
     // 1. Query native Android MediaStore
     try {
       final cameraMedia = await DeviceMediaService.queryCameraMedia();
       for (final item in cameraMedia) {
+        scannedCount++;
+        if (scannedCount % 20 == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
         final path = item['path'] as String?;
         final filename = item['name'] as String? ?? 'media.jpg';
         final mimeType = item['mimeType'] as String? ?? 'image/jpeg';
@@ -656,7 +663,7 @@ class AutoBackupService {
         final dateTakenMs = item['dateTaken'] as num?;
         final takenAt = dateTakenMs != null && dateTakenMs > 0
             ? DateTime.fromMillisecondsSinceEpoch(dateTakenMs.toInt())
-            : (file.existsSync() ? file.lastModifiedSync() : DateTime.now());
+            : file.lastModifiedSync();
 
         // When onlyNewPhotos is true, skip media created before this folder's backup was started
         final folderMinTime = minTimestampMs ?? folderConfig.enabledAt ?? defaultMinTime;

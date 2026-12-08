@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../data/homespace_api_client.dart';
 import '../domain/models.dart';
+import '../services/secure_storage_service.dart';
 import 'auto_backup_service.dart';
 
 abstract interface class SessionStore {
@@ -33,15 +34,20 @@ class MemorySessionStore implements SessionStore {
 }
 
 class FileSessionStore implements SessionStore {
+  static const String _secureKey = 'session_v1';
   final Future<Directory> Function() directoryProvider;
+  final bool useSecureStorage;
   Future<Directory>? _directory;
 
-  FileSessionStore(this.directoryProvider);
+  FileSessionStore(this.directoryProvider, {this.useSecureStorage = false});
 
-  factory FileSessionStore.android() => FileSessionStore(() async {
-    final documents = await getApplicationDocumentsDirectory();
-    return Directory('${documents.path}/homespace');
-  });
+  factory FileSessionStore.android() => FileSessionStore(
+    () async {
+      final documents = await getApplicationDocumentsDirectory();
+      return Directory('${documents.path}/homespace');
+    },
+    useSecureStorage: true,
+  );
 
   Future<File> _file() async {
     final dir = await (_directory ??= directoryProvider());
@@ -49,16 +55,40 @@ class FileSessionStore implements SessionStore {
     return File('${dir.path}/session.json');
   }
 
+  Map<String, dynamic>? _decodeJson(String raw) {
+    if (raw.trim().isEmpty) return null;
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) return decoded;
+    return null;
+  }
+
   @override
   Future<Map<String, dynamic>?> loadSession() async {
     try {
+      if (useSecureStorage && SecureStorageService.isSupported) {
+        final encrypted = await SecureStorageService.read(_secureKey);
+        if (encrypted != null) {
+          return _decodeJson(encrypted);
+        }
+        // Migrate legacy plaintext session.json into Keystore storage and delete plaintext.
+        final file = await _file();
+        if (await file.exists()) {
+          final raw = await file.readAsString();
+          final decoded = _decodeJson(raw);
+          if (decoded != null) {
+            await SecureStorageService.write(_secureKey, jsonEncode(decoded));
+            try {
+              await file.delete();
+            } catch (_) {}
+            return decoded;
+          }
+        }
+        return null;
+      }
+
       final file = await _file();
       if (!await file.exists()) return null;
-      final content = await file.readAsString();
-      if (content.trim().isEmpty) return null;
-      final decoded = jsonDecode(content);
-      if (decoded is Map<String, dynamic>) return decoded;
-      return null;
+      return _decodeJson(await file.readAsString());
     } catch (_) {
       return null;
     }
@@ -67,14 +97,28 @@ class FileSessionStore implements SessionStore {
   @override
   Future<void> saveSession(Map<String, dynamic> data) async {
     try {
+      final encoded = jsonEncode(data);
+      if (useSecureStorage && SecureStorageService.isSupported) {
+        final ok = await SecureStorageService.write(_secureKey, encoded);
+        if (ok) {
+          try {
+            final file = await _file();
+            if (await file.exists()) await file.delete();
+          } catch (_) {}
+          return;
+        }
+      }
       final file = await _file();
-      await file.writeAsString(jsonEncode(data), flush: true);
+      await file.writeAsString(encoded, flush: true);
     } catch (_) {}
   }
 
   @override
   Future<void> clearSession() async {
     try {
+      if (useSecureStorage && SecureStorageService.isSupported) {
+        await SecureStorageService.delete(_secureKey);
+      }
       final file = await _file();
       if (await file.exists()) {
         await file.delete();
@@ -86,6 +130,7 @@ class FileSessionStore implements SessionStore {
 class FrontendSession extends ChangeNotifier {
   final SessionStore? _store;
   Future<void> Function()? onRemoteLogout;
+  Future<void> Function()? onLogout;
   bool _open = false;
   Uri? _serverUri;
   String? _authToken;
@@ -100,6 +145,7 @@ class FrontendSession extends ChangeNotifier {
     Uri? serverUri,
     SessionStore? store,
     this.onRemoteLogout,
+    this.onLogout,
     // ignore: prefer_initializing_formals
   })  : _serverUri = serverUri,
         // ignore: prefer_initializing_formals
@@ -122,6 +168,10 @@ class FrontendSession extends ChangeNotifier {
       return false;
     }
     final data = await _store.loadSession();
+    final uriStr = data?['serverUri'] as String?;
+    if (uriStr != null && uriStr.isNotEmpty) {
+      _serverUri = Uri.tryParse(uriStr) ?? _serverUri;
+    }
     if (data != null &&
         data['token'] is String &&
         (data['token'] as String).isNotEmpty) {
@@ -130,11 +180,7 @@ class FrontendSession extends ChangeNotifier {
       final email = data['email'] as String?;
       final name = data['name'] as String?;
       final toneStr = data['avatarTone'] as String?;
-      final uriStr = data['serverUri'] as String?;
 
-      if (uriStr != null && uriStr.isNotEmpty) {
-        _serverUri = Uri.tryParse(uriStr) ?? _serverUri;
-      }
       _authToken = token;
       _userId = userId;
       _userEmail = email;
@@ -195,20 +241,55 @@ class FrontendSession extends ChangeNotifier {
       AutoBackupService.syncConfigToNative(
         serverUri: serverUri.toString(),
         token: token,
+        userId: userId,
       ).catchError((_) {}),
     );
+  }
+
+  Future<void> syncVerifiedUser({
+    required String userId,
+    required String email,
+    required String name,
+    required AvatarTone avatarTone,
+    required bool isAdmin,
+  }) async {
+    if (_userId != userId) return;
+    final changed = _userEmail != email ||
+        _userName != name ||
+        _avatarTone != avatarTone ||
+        _isAdmin != isAdmin;
+    if (!changed) return;
+    _userEmail = email;
+    _userName = name;
+    _avatarTone = avatarTone;
+    _isAdmin = isAdmin;
+    notifyListeners();
+    if (_store != null && _serverUri != null && _authToken != null) {
+      await _store.saveSession({
+        'serverUri': _serverUri.toString(),
+        'token': _authToken,
+        'userId': _userId,
+        'email': _userEmail,
+        'isAdmin': _isAdmin,
+        // ignore: use_null_aware_elements
+        if (_userName != null) 'name': _userName,
+        // ignore: use_null_aware_elements
+        if (_avatarTone != null) 'avatarTone': _avatarTone!.name,
+        'updatedAt': DateTime.now().toIso8601String(),
+      });
+    }
   }
 
   Future<void> updateServerUri(Uri? uri) async {
     _serverUri = uri;
     notifyListeners();
-    if (_store != null && _authToken != null) {
+    if (_store != null) {
       await _store.saveSession({
         if (uri != null) 'serverUri': uri.toString(),
-        'token': _authToken,
-        'userId': _userId,
-        'email': _userEmail,
-        'isAdmin': _isAdmin,
+        if (_authToken != null) 'token': _authToken,
+        if (_userId != null) 'userId': _userId,
+        if (_userEmail != null) 'email': _userEmail,
+        if (_authToken != null) 'isAdmin': _isAdmin,
         // ignore: use_null_aware_elements
         if (_userName != null) 'name': _userName,
         // ignore: use_null_aware_elements
@@ -234,6 +315,16 @@ class FrontendSession extends ChangeNotifier {
         oldUri != null &&
         oldUri.hasAuthority;
 
+    if (onLogout != null) {
+      try {
+        await onLogout!();
+      } catch (_) {}
+    } else if (wasRemote && onRemoteLogout != null) {
+      try {
+        await onRemoteLogout!();
+      } catch (_) {}
+    }
+
     _open = false;
     _authToken = null;
     _userId = null;
@@ -253,11 +344,6 @@ class FrontendSession extends ChangeNotifier {
           client.close();
         }
       }());
-      if (onRemoteLogout != null) {
-        try {
-          await onRemoteLogout!();
-        } catch (_) {}
-      }
     }
 
     if (_store != null) {
@@ -268,6 +354,7 @@ class FrontendSession extends ChangeNotifier {
       AutoBackupService.syncConfigToNative(
         serverUri: '',
         token: '',
+        userId: '',
       ).catchError((_) {}),
     );
   }

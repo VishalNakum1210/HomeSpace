@@ -68,6 +68,7 @@ abstract class HomeRepository extends ChangeNotifier
   String? get bootError;
   String? get recoveryNotice;
   int get pendingWrites;
+  int get storageVersion => 0;
   DemoScenario get scenario;
   LibrarySnapshot get snapshot;
   ConnectionRepository get connection;
@@ -76,6 +77,7 @@ abstract class HomeRepository extends ChangeNotifier
   void setScenario(DemoScenario scenario);
   String groupFor(MediaItem item);
   Future<void> clearUserData();
+  Future<void> resetForLogout();
   Future<void> resetToDemo();
   Future<StorageBreakdown> getStorageBreakdown();
   Future<List<FamilyAccount>> getFamilyAccounts();
@@ -87,6 +89,7 @@ abstract class HomeRepository extends ChangeNotifier
     int storageQuotaBytes = 15 * 1024 * 1024 * 1024,
     bool isAdmin = false,
   });
+  Future<void> updateFamilyMemberQuota(String userId, int storageQuotaBytes);
   Future<void> deleteFamilyMember(String userId);
 }
 

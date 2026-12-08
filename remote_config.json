@@ -1,0 +1,11 @@
+{
+  "parameters": {
+    "homespace_server_url": {
+      "defaultValue": {
+        "value": "https://beast-auckland-costa-solaris.trycloudflare.com"
+      },
+      "description": "Active HTTPS URL for the family HomeSpace backend server.",
+      "valueType": "STRING"
+    }
+  }
+}

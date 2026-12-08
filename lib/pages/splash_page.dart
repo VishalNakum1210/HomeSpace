@@ -2,8 +2,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../application/frontend_session.dart';
+import '../data/local_home_repository.dart';
 import '../design/cartoon_artwork.dart';
 import '../domain/repositories.dart';
+import '../services/remote_config_service.dart';
 
 class SplashPage extends StatefulWidget {
   final FrontendSession? session;
@@ -45,15 +47,66 @@ class _SplashPageState extends State<SplashPage> with SingleTickerProviderStateM
   void _scheduleTransition() {
     final isTest = const bool.fromEnvironment('FLUTTER_TEST') ||
         WidgetsBinding.instance.runtimeType.toString().contains('Test');
-    final duration = isTest
-        ? const Duration(milliseconds: 100)
-        : const Duration(milliseconds: 2400);
+    if (isTest && !RemoteConfigService.hasTestOverride) {
+      _timer = Timer(const Duration(milliseconds: 100), () {
+        if (mounted) {
+          widget.onInitialized();
+        }
+      });
+      return;
+    }
 
-    _timer = Timer(duration, () {
+    final minDelay = isTest
+        ? const Duration(milliseconds: 100)
+        : const Duration(milliseconds: 1800);
+    unawaited(() async {
+      RemoteConfigResolution? resolution;
+      try {
+        await Future.wait([
+          Future<void>.delayed(minDelay),
+          () async {
+            resolution = await RemoteConfigService.resolveAndApplyServerUrl(
+              session: widget.session,
+              connection: widget.repository.connection,
+              repository: widget.repository,
+              forceRefresh: true,
+            ).timeout(const Duration(seconds: 8), onTimeout: () {
+              return RemoteConfigResolution(
+                uri: widget.session?.serverUri,
+                source: widget.session?.serverUri != null
+                    ? RemoteUrlSource.savedFallback
+                    : RemoteUrlSource.none,
+                updated: false,
+              );
+            });
+          }(),
+        ]);
+      } catch (_) {}
+
+      final activeUri = resolution?.uri ?? widget.session?.serverUri;
+      final repo = widget.repository;
+      final session = widget.session;
+      if (activeUri != null &&
+          session != null &&
+          session.isAuthenticated &&
+          session.authToken != null &&
+          !session.authToken!.startsWith('local_') &&
+          repo is LocalHomeRepository &&
+          !(resolution?.updated ?? false)) {
+        unawaited(
+          repo
+              .syncWithServer(
+                serverUri: activeUri,
+                token: session.authToken!,
+                clearLocalFirst: false,
+              )
+              .catchError((_) {}),
+        );
+      }
       if (mounted) {
         widget.onInitialized();
       }
-    });
+    }());
   }
 
   @override

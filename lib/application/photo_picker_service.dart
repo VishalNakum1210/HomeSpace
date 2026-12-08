@@ -11,6 +11,7 @@ import '../domain/repositories.dart';
 import '../pages/library_widgets.dart';
 import '../pages/uploads_page.dart';
 import '../widgets/app_lock_overlay.dart';
+import 'device_media_service.dart';
 import 'frontend_session.dart';
 import 'home_scope.dart';
 
@@ -97,8 +98,8 @@ class PhotoPickerHelper {
                     foregroundColor: Color(0xFFE65100),
                     child: Icon(Icons.videocam_rounded),
                   ),
-                  title: const Text('Choose video'),
-                  subtitle: const Text('Upload a short clip'),
+                  title: const Text('Choose videos'),
+                  subtitle: const Text('Select one or more videos'),
                   onTap: () {
                     Navigator.pop(sheetContext);
                     pickVideo(
@@ -190,15 +191,15 @@ class PhotoPickerHelper {
     String? targetAlbumId,
   }) async {
     try {
-      final video = await AppLockOverlay.runWithoutLock(
-        () => _picker.pickVideo(source: ImageSource.gallery),
+      final selected = await AppLockOverlay.runWithoutLock(
+        () => _picker.pickMultipleMedia(),
       );
-      if (video == null) return;
+      if (selected.isEmpty) return;
 
       if (!context.mounted) return;
       _processFiles(
         context,
-        files: [video],
+        files: selected,
         repository: repository,
         session: session,
         kind: MediaKind.video,
@@ -214,6 +215,31 @@ class PhotoPickerHelper {
         ),
       );
     }
+  }
+
+  static bool _isVideoFile(XFile file, String? detectedMime, MediaKind fallback) {
+    if (detectedMime != null && detectedMime.startsWith('video/')) return true;
+    if (detectedMime != null && detectedMime.startsWith('image/')) return false;
+    final lower = file.name.toLowerCase();
+    if (lower.endsWith('.mp4') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.webm') ||
+        lower.endsWith('.avi') ||
+        lower.endsWith('.3gp') ||
+        lower.endsWith('.m4v')) {
+      return true;
+    }
+    if (lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic') ||
+        lower.endsWith('.heif') ||
+        lower.endsWith('.gif')) {
+      return false;
+    }
+    return fallback == MediaKind.video;
   }
 
   static Future<String> _persistLocalCopy(XFile file, String id, String filename) async {
@@ -274,12 +300,21 @@ class PhotoPickerHelper {
     for (var i = 0; i < files.length; i++) {
       final file = files[i];
       final filename = file.name;
-      final mimeType = lookupMimeType(filename) ?? (kind == MediaKind.video ? 'video/mp4' : 'image/jpeg');
+      final detectedMime = file.mimeType ?? lookupMimeType(filename);
+      final isVideo = _isVideoFile(file, detectedMime, kind);
+      final fileKind = isVideo ? MediaKind.video : MediaKind.photo;
+      final mimeType = detectedMime ?? (isVideo ? 'video/mp4' : 'image/jpeg');
 
-      DateTime? takenAt;
-      try {
-        takenAt = await file.lastModified();
-      } catch (_) {}
+      DateTime? takenAt = await DeviceMediaService.getMediaTakenAt(
+        filePath: file.path,
+        fileName: filename,
+        isVideo: isVideo,
+      );
+      if (takenAt == null) {
+        try {
+          takenAt = await file.lastModified();
+        } catch (_) {}
+      }
       takenAt ??= DateTime.now();
 
       final fileLength = await file.length();
@@ -304,9 +339,9 @@ class PhotoPickerHelper {
           id: localId,
           asset: persistedPath,
           title: filename,
-          category: category,
+          category: isVideo ? 'Videos' : category,
           takenAt: takenAt,
-          kind: kind,
+          kind: fileKind,
           sizeBytes: fileLength,
           mimeType: mimeType,
         );

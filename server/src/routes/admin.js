@@ -186,9 +186,16 @@ export async function adminRoutes(fastify, options) {
         updates.push('avatar_tone = ?');
         values.push(avatarTone.trim().toLowerCase());
       }
-      if (storageQuotaBytes !== undefined && typeof storageQuotaBytes === 'number' && Number.isFinite(storageQuotaBytes) && storageQuotaBytes > 0) {
+      if (storageQuotaBytes !== undefined) {
+        const numericQuota = Number(storageQuotaBytes);
+        if (!Number.isFinite(numericQuota) || numericQuota <= 0) {
+          db.exec('ROLLBACK;');
+          return reply.code(400).send({
+            error: { code: 'INVALID_QUOTA', message: 'storageQuotaBytes must be a positive number.' },
+          });
+        }
         updates.push('storage_quota_bytes = ?');
-        values.push(Math.floor(storageQuotaBytes));
+        values.push(Math.floor(numericQuota));
       }
       if (isAdmin !== undefined && typeof isAdmin === 'boolean') {
         updates.push('is_admin = ?');

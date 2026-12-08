@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -223,6 +224,7 @@ class _PhotoThumbnailTileState extends State<_PhotoThumbnailTile> {
           if (await tempPart.exists() && await tempPart.length() > 0) {
             await tempPart.rename(cacheFile.path);
             _putBounded(_diskThumbCache, id, cacheFile.path);
+            unawaited(CacheService.enforceCacheLimitThrottled());
             return cacheFile.path;
           }
         }
@@ -263,22 +265,24 @@ class _PhotoThumbnailTileState extends State<_PhotoThumbnailTile> {
   @override
   Widget build(BuildContext context) {
     if (_resolvedPath != null) {
-      if (File(_resolvedPath!).existsSync()) {
-        return Image.file(
-          File(_resolvedPath!),
-          fit: BoxFit.cover,
-          cacheWidth: 360,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => _fallbackWidget(),
-        );
-      } else {
-        // Local file was removed/deleted; clear stale state and re-resolve from server.
-        _resolvedPath = null;
-        _localPathCache.remove(widget.media.title.trim());
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _resolveThumbnail();
-        });
-      }
+      final resolvedPath = _resolvedPath!;
+      return Image.file(
+        File(resolvedPath),
+        fit: BoxFit.cover,
+        cacheWidth: 360,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) {
+          if (!File(resolvedPath).existsSync()) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _resolvedPath != resolvedPath) return;
+              _localPathCache.remove(widget.media.title.trim());
+              setState(() => _resolvedPath = null);
+              _resolveThumbnail();
+            });
+          }
+          return _fallbackWidget();
+        },
+      );
     }
 
     final session = FrontendSessionScope.maybeOf(context);
@@ -301,21 +305,6 @@ class _PhotoThumbnailTileState extends State<_PhotoThumbnailTile> {
           if (wasSynchronouslyLoaded || frame != null) return child;
           return _placeholder();
         },
-        errorBuilder: (_, _, _) {
-          if (_resolvedPath != null && File(_resolvedPath!).existsSync()) {
-            return Image.file(File(_resolvedPath!), fit: BoxFit.cover, cacheWidth: 360);
-          }
-          return _fallbackWidget();
-        },
-      );
-    }
-
-    if (!kIsWeb && File(widget.media.asset).existsSync()) {
-      return Image.file(
-        File(widget.media.asset),
-        fit: BoxFit.cover,
-        cacheWidth: 360,
-        gaplessPlayback: true,
         errorBuilder: (_, _, _) => _fallbackWidget(),
       );
     }
@@ -492,6 +481,7 @@ class _VideoThumbnailTileState extends State<_VideoThumbnailTile> {
               if (await tempPart.exists() && await tempPart.length() > 0) {
                 await tempPart.rename(cacheFile.path);
                 _putVideoCache(id, cacheFile.path);
+                unawaited(CacheService.enforceCacheLimitThrottled());
                 return cacheFile.path;
               }
             }
@@ -520,21 +510,23 @@ class _VideoThumbnailTileState extends State<_VideoThumbnailTile> {
 
     Widget imageWidget;
     if (_localThumbPath != null) {
-      if (File(_localThumbPath!).existsSync()) {
-        imageWidget = Image.file(
-          File(_localThumbPath!),
-          fit: BoxFit.cover,
-          cacheWidth: 360,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => _fallbackPoster(),
-        );
-      } else {
-        _localThumbPath = null;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _resolveThumbnail();
-        });
-        imageWidget = _fallbackPoster();
-      }
+      final thumbPath = _localThumbPath!;
+      imageWidget = Image.file(
+        File(thumbPath),
+        fit: BoxFit.cover,
+        cacheWidth: 360,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) {
+          if (!File(thumbPath).existsSync()) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _localThumbPath != thumbPath) return;
+              setState(() => _localThumbPath = null);
+              _resolveThumbnail();
+            });
+          }
+          return _fallbackPoster();
+        },
+      );
     } else if (targetUri != null) {
       final token = session?.authToken;
       imageWidget = Image.network(

@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../application/auto_backup_service.dart';
+import '../application/device_media_service.dart';
 import '../application/frontend_session.dart';
 import '../application/home_scope.dart';
+import '../application/known_accounts.dart';
 import '../data/homespace_api_client.dart';
 import '../data/local_home_repository.dart';
 import '../data/tls_trust.dart';
@@ -14,6 +16,9 @@ import '../design/space_symbols.dart';
 import '../design/space_theme.dart';
 import '../design/space_widgets.dart';
 import '../design/system_ui.dart';
+import '../services/remote_config_service.dart';
+import 'library_widgets.dart';
+import 'media_viewer.dart';
 
 class AuthPage extends StatefulWidget {
   final FrontendSession session;
@@ -98,6 +103,12 @@ class _AuthPageState extends State<AuthPage> {
     return false;
   }
 
+  void _clearInMemoryMediaCaches() {
+    DeviceMediaService.clearLocalMediaCache();
+    MediaThumbnail.clearLocalCaches();
+    MediaViewer.clearLocalCaches();
+  }
+
   Future<void> _completeLocalRegistration({
     required String name,
     required String email,
@@ -109,25 +120,36 @@ class _AuthPageState extends State<AuthPage> {
     final effectiveUri = serverUri ??
         widget.session.serverUri ??
         Uri.parse('http://127.0.0.1:8888');
-    final localUserId = 'u_${DateTime.now().millisecondsSinceEpoch.toRadixString(16)}';
+    final localUserId = KnownAccountsStore.localUserIdForEmail(email);
     final localToken = 'local_${DateTime.now().millisecondsSinceEpoch}';
 
-    try {
-      final repo = HomeScope.of(context);
-      if (repo is LocalHomeRepository) {
-        await repo.initForAuthenticatedUser(
-          userId: localUserId,
-          name: name,
-          avatarTone: avatarTone,
-          isAdmin: false,
-          clearDemoSeed: true,
-          serverUri: effectiveUri,
-          token: localToken,
-        );
-      } else {
-        await repo.updateProfile(name, avatarTone);
-      }
-    } catch (_) {}
+    _clearInMemoryMediaCaches();
+    await KnownAccountsStore.recordAccount(
+      KnownAccount(
+        userId: localUserId,
+        email: email.trim(),
+        name: name,
+        avatarTone: avatarTone,
+        isAdmin: false,
+        isLocalOnly: true,
+      ),
+    );
+    if (!mounted) return;
+
+    final repo = HomeScope.of(context);
+    if (repo is LocalHomeRepository) {
+      await repo.initForAuthenticatedUser(
+        userId: localUserId,
+        name: name,
+        avatarTone: avatarTone,
+        isAdmin: false,
+        clearDemoSeed: true,
+        serverUri: effectiveUri,
+        token: localToken,
+      );
+    } else {
+      await repo.updateProfile(name, avatarTone);
+    }
 
     await widget.session.setAuthenticated(
       serverUri: effectiveUri,
@@ -169,21 +191,30 @@ class _AuthPageState extends State<AuthPage> {
         widget.session.serverUri ??
         Uri.parse('http://127.0.0.1:8888');
 
+    final normalizedEmail = KnownAccountsStore.normalizeEmail(email);
+    final known = await KnownAccountsStore.findByEmail(normalizedEmail);
+    if (!mounted) return;
+
     final repo = HomeScope.of(context);
     String userName = '';
     AvatarTone userTone = avatarTone ?? selectedTone;
-    String localUserId = '';
+    late final String localUserId;
 
-    if (repo is LocalHomeRepository) {
-      final profile = repo.profile;
-      if (widget.session.userEmail == email &&
-          profile.name.isNotEmpty &&
-          profile.name != 'Local User') {
-        userName = profile.name;
-        userTone = avatarTone ?? profile.avatarTone;
-      }
-      if (profile.userId.isNotEmpty && profile.userId != 'local_user') {
-        localUserId = profile.userId;
+    if (known != null && known.isLocalOnly) {
+      localUserId = known.userId;
+      userName = known.name;
+      userTone = avatarTone ?? known.avatarTone;
+    } else {
+      // Never reuse another user's profile.userId or unverified remote cache offline.
+      localUserId = KnownAccountsStore.localUserIdForEmail(normalizedEmail);
+      if (repo is LocalHomeRepository &&
+          widget.session.userEmail != null &&
+          KnownAccountsStore.normalizeEmail(widget.session.userEmail!) ==
+              normalizedEmail &&
+          repo.profile.name.isNotEmpty &&
+          repo.profile.name != 'Local User') {
+        userName = repo.profile.name;
+        userTone = avatarTone ?? repo.profile.avatarTone;
       }
     }
 
@@ -197,25 +228,35 @@ class _AuthPageState extends State<AuthPage> {
       }
     }
 
-    if (localUserId.isEmpty) {
-      localUserId = 'u_${DateTime.now().millisecondsSinceEpoch.toRadixString(16)}';
-    }
     final localToken = 'local_${DateTime.now().millisecondsSinceEpoch}';
-
-    try {
-      if (repo is LocalHomeRepository) {
-        await repo.initForAuthenticatedUser(
+    _clearInMemoryMediaCaches();
+    if (known == null) {
+      await KnownAccountsStore.recordAccount(
+        KnownAccount(
           userId: localUserId,
+          email: email.trim(),
           name: userName,
           avatarTone: userTone,
           isAdmin: false,
-          serverUri: effectiveUri,
-          token: localToken,
-        );
-      } else {
-        await repo.updateProfile(userName, userTone);
-      }
-    } catch (_) {}
+          isLocalOnly: true,
+        ),
+      );
+      if (!mounted) return;
+    }
+
+    if (repo is LocalHomeRepository) {
+      await repo.initForAuthenticatedUser(
+        userId: localUserId,
+        name: userName,
+        avatarTone: userTone,
+        isAdmin: false,
+        clearDemoSeed: true,
+        serverUri: effectiveUri,
+        token: localToken,
+      );
+    } else {
+      await repo.updateProfile(userName, userTone);
+    }
 
     await widget.session.setAuthenticated(
       serverUri: effectiveUri,
@@ -246,12 +287,82 @@ class _AuthPageState extends State<AuthPage> {
     }
   }
 
+  Future<void> _finishRemoteAuth(
+    HomeSpaceAuthResult result,
+    Uri targetUri, {
+    required String welcomeMessage,
+  }) async {
+    final effectiveUri = result.resolvedServerUri ?? targetUri;
+    _clearInMemoryMediaCaches();
+    await KnownAccountsStore.recordAccount(
+      KnownAccount(
+        userId: result.userId,
+        email: result.email,
+        name: result.name,
+        avatarTone: result.avatarTone,
+        isAdmin: result.isAdmin,
+        isLocalOnly: false,
+      ),
+    );
+    if (!mounted) return;
+    final repo = HomeScope.of(context);
+    if (repo is LocalHomeRepository) {
+      await repo.initForAuthenticatedUser(
+        userId: result.userId,
+        name: result.name,
+        avatarTone: result.avatarTone,
+        isAdmin: result.isAdmin,
+        clearDemoSeed: true,
+        serverUri: effectiveUri,
+        token: result.token,
+      );
+    } else {
+      await repo.updateProfile(result.name, result.avatarTone);
+    }
+    if (!mounted) return;
+    await widget.session.setAuthenticated(
+      serverUri: effectiveUri,
+      token: result.token,
+      userId: result.userId,
+      email: result.email,
+      name: result.name,
+      avatarTone: result.avatarTone,
+      isAdmin: result.isAdmin,
+    );
+    TextInput.finishAutofillContext(shouldSave: false);
+    password.clear();
+    confirmation.clear();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(welcomeMessage),
+          backgroundColor: const Color(0xFF287000),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    }
+  }
+
   Future<void> submit() async {
     if (submitting) return;
     if (!form.currentState!.validate()) return;
     FocusManager.instance.primaryFocus?.unfocus();
 
-    final targetUri = widget.session.serverUri;
+    final isTest = const bool.fromEnvironment('FLUTTER_TEST') ||
+        WidgetsBinding.instance.runtimeType.toString().contains('Test');
+    var targetUri = widget.session.serverUri;
+    if (targetUri == null && (!isTest || RemoteConfigService.hasTestOverride)) {
+      setState(() => submitting = true);
+      final resolution = await RemoteConfigService.resolveAndApplyServerUrl(
+        session: widget.session,
+        forceRefresh: true,
+      );
+      if (!mounted) return;
+      targetUri = resolution.uri ?? widget.session.serverUri;
+      setState(() => submitting = false);
+    }
+
     if (targetUri == null) {
       if (register) {
         setState(() => submitting = true);
@@ -307,46 +418,11 @@ class _AuthPageState extends State<AuthPage> {
           avatarTone: selectedTone,
         );
         if (!mounted) return;
-        final effectiveUri = result.resolvedServerUri ?? targetUri;
-        try {
-          final repo = HomeScope.of(context);
-          if (repo is LocalHomeRepository) {
-            await repo.initForAuthenticatedUser(
-              userId: result.userId,
-              name: result.name,
-              avatarTone: result.avatarTone,
-              isAdmin: result.isAdmin,
-              clearDemoSeed: true,
-              serverUri: effectiveUri,
-              token: result.token,
-            );
-          } else {
-            await repo.updateProfile(result.name, result.avatarTone);
-          }
-        } catch (_) {}
-        if (!mounted) return;
-        await widget.session.setAuthenticated(
-          serverUri: effectiveUri,
-          token: result.token,
-          userId: result.userId,
-          email: result.email,
-          name: result.name,
-          avatarTone: result.avatarTone,
-          isAdmin: result.isAdmin,
+        await _finishRemoteAuth(
+          result,
+          targetUri,
+          welcomeMessage: 'Welcome to HomeSpace, ${result.name}!',
         );
-        TextInput.finishAutofillContext(shouldSave: false);
-        password.clear();
-        confirmation.clear();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Welcome to HomeSpace, ${result.name}!'),
-              backgroundColor: const Color(0xFF287000),
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 3),
-            ),
-          );
-        }
       } else {
         final result = await client.login(
           baseUri: targetUri,
@@ -354,46 +430,11 @@ class _AuthPageState extends State<AuthPage> {
           password: password.text,
         );
         if (!mounted) return;
-        final effectiveUri = result.resolvedServerUri ?? targetUri;
-        try {
-          final repo = HomeScope.of(context);
-          if (repo is LocalHomeRepository) {
-            await repo.initForAuthenticatedUser(
-              userId: result.userId,
-              name: result.name,
-              avatarTone: result.avatarTone,
-              isAdmin: result.isAdmin,
-              clearDemoSeed: true,
-              serverUri: effectiveUri,
-              token: result.token,
-            );
-          } else {
-            await repo.updateProfile(result.name, result.avatarTone);
-          }
-        } catch (_) {}
-        if (!mounted) return;
-        await widget.session.setAuthenticated(
-          serverUri: effectiveUri,
-          token: result.token,
-          userId: result.userId,
-          email: result.email,
-          name: result.name,
-          avatarTone: result.avatarTone,
-          isAdmin: result.isAdmin,
+        await _finishRemoteAuth(
+          result,
+          targetUri,
+          welcomeMessage: 'Welcome back, ${result.name}!',
         );
-        TextInput.finishAutofillContext(shouldSave: false);
-        password.clear();
-        confirmation.clear();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Welcome back, ${result.name}!'),
-              backgroundColor: const Color(0xFF287000),
-              behavior: SnackBarBehavior.floating,
-              duration: const Duration(seconds: 3),
-            ),
-          );
-        }
       }
     } on HomeSpaceServerException catch (e) {
       if (!mounted) return;
@@ -1246,6 +1287,38 @@ class _ServerAddressDialogState extends State<_ServerAddressDialog> {
     _testConnection();
   }
 
+  Future<void> _syncFromCloud() async {
+    if (testing) return;
+    setState(() {
+      testing = true;
+      testResult = null;
+    });
+    final res = await RemoteConfigService.resolveAndApplyServerUrl(
+      forceRefresh: true,
+    );
+    if (!mounted) return;
+    if (res.uri != null) {
+      final url = res.uri.toString();
+      controller.text = url;
+      controller.selection = TextSelection.fromPosition(
+        TextPosition(offset: url.length),
+      );
+      setState(() {
+        testing = false;
+        testSuccess = res.source == RemoteUrlSource.remoteConfigVerified;
+        testResult = testSuccess
+            ? 'Synced from Firebase Remote Config and verified!'
+            : 'Loaded $url from cloud (server currently unreachable).';
+      });
+    } else {
+      setState(() {
+        testing = false;
+        testSuccess = false;
+        testResult = 'No server URL published in Firebase Remote Config yet.';
+      });
+    }
+  }
+
   Widget _presetChip(String label, String url) {
     return ActionChip(
       label: Text(label, style: const TextStyle(fontSize: 11)),
@@ -1295,6 +1368,11 @@ class _ServerAddressDialogState extends State<_ServerAddressDialog> {
                   spacing: 6,
                   runSpacing: 6,
                   children: [
+                    ActionChip(
+                      label: const Text('Cloud Sync', style: TextStyle(fontSize: 11)),
+                      padding: EdgeInsets.zero,
+                      onPressed: testing ? null : _syncFromCloud,
+                    ),
                     _presetChip('USB Proxy', 'http://127.0.0.1:8888'),
                     _presetChip('Local LAN', 'http://192.168.1.100:8888'),
                     _presetChip('Local Device', ''),
