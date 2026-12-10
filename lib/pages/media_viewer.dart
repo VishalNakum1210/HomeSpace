@@ -1551,6 +1551,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
   String? _fallbackThumbPath;
   bool _isLoading = false;
   bool _hasError = false;
+  bool _hdLoadFailed = false;
 
   @override
   void initState() {
@@ -1577,6 +1578,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
     if (oldWidget.item.id != widget.item.id ||
         oldWidget.item.asset != widget.item.asset) {
       _hasError = false;
+      _hdLoadFailed = false;
       _isLoading = false;
       _resolvedPath = null;
       _fallbackThumbPath = null;
@@ -1656,13 +1658,13 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
           if (token != null && !token.startsWith('local_')) {
             req.headers['Authorization'] = 'Bearer $token';
           }
-          final streamed = await client.send(req).timeout(const Duration(seconds: 30));
+          final streamed = await client.send(req).timeout(const Duration(seconds: 12));
 
           if (streamed.statusCode == 200) {
             final tempPart = File('${previewCache.path}.part');
             final sink = tempPart.openWrite();
             try {
-              await streamed.stream.pipe(sink).timeout(const Duration(seconds: 90));
+              await streamed.stream.pipe(sink).timeout(const Duration(seconds: 30));
             } catch (_) {
               try {
                 if (await tempPart.exists()) await tempPart.delete();
@@ -1864,7 +1866,10 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
     final token = mounted ? FrontendSessionScope.maybeOf(context)?.authToken : null;
 
     if (mounted && _resolvedPath == null) {
-      setState(() => _isLoading = true);
+      setState(() {
+        _isLoading = true;
+        _hdLoadFailed = false;
+      });
     }
 
     final result = await _startPreviewDownload(
@@ -1881,6 +1886,7 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         _fallbackThumbPath = result.substring('thumb:'.length);
         _isLoading = false;
         _hasError = false;
+        _hdLoadFailed = previewUri != null;
       });
     } else if (result != null) {
       final decodeWidth = _viewerDecodeWidth(context);
@@ -1893,11 +1899,13 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
         _resolvedPath = result;
         _isLoading = false;
         _hasError = false;
+        _hdLoadFailed = false;
       });
       if (widget.active) widget.onHighResReady?.call();
     } else {
       setState(() {
         _isLoading = false;
+        _hdLoadFailed = _fallbackThumbPath != null && previewUri != null;
         if (_resolvedPath == null && _fallbackThumbPath == null) {
           _hasError = true;
         }
@@ -1986,6 +1994,32 @@ class _PhotoViewerViewState extends State<_PhotoViewerView> {
                   child: CircularProgressIndicator(
                     strokeWidth: 2,
                     color: Colors.white,
+                  ),
+                ),
+              ),
+            )
+          else if (_hdLoadFailed)
+            Positioned(
+              bottom: 24,
+              right: 24,
+              child: GestureDetector(
+                onTap: _resolvePhoto,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.refresh_rounded, size: 16, color: Colors.white),
+                      SizedBox(width: 6),
+                      Text(
+                        'Retry HD',
+                        style: TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                    ],
                   ),
                 ),
               ),

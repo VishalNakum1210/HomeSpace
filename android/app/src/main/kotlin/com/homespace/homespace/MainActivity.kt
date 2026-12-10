@@ -296,25 +296,52 @@ class MainActivity : FlutterFragmentActivity() {
                 ioExecutor.execute {
                     try {
                         val uri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                        val proj = arrayOf(MediaStore.MediaColumns.DATA)
+                        val proj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            arrayOf(
+                                MediaStore.MediaColumns.DATA,
+                                MediaStore.MediaColumns.DISPLAY_NAME,
+                                MediaStore.MediaColumns.RELATIVE_PATH
+                            )
+                        } else {
+                            arrayOf(
+                                MediaStore.MediaColumns.DATA,
+                                MediaStore.MediaColumns.DISPLAY_NAME
+                            )
+                        }
                         var foundPath: String? = null
 
-                        contentResolver.query(
-                            uri,
-                            proj,
-                            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? COLLATE NOCASE",
-                            arrayOf(fileName),
-                            null
-                        )?.use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val col = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
-                                if (col != -1 && !cursor.isNull(col)) {
-                                    val p = cursor.getString(col)
-                                    if (!p.isNullOrEmpty() && File(p).exists()) {
-                                        foundPath = p
+                        fun queryCursor(selection: String, selectionArgs: Array<String>) {
+                            if (foundPath != null) return
+                            contentResolver.query(uri, proj, selection, selectionArgs, null)?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val col = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                                    if (col != -1 && !cursor.isNull(col)) {
+                                        val p = cursor.getString(col)
+                                        if (!p.isNullOrEmpty() && File(p).exists()) {
+                                            foundPath = p
+                                            return
+                                        }
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                                        val relCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                                        if (nameCol != -1 && relCol != -1 && !cursor.isNull(nameCol) && !cursor.isNull(relCol)) {
+                                            val name = cursor.getString(nameCol)
+                                            val rel = cursor.getString(relCol)
+                                            val reconstructed = File("/storage/emulated/0/$rel$name")
+                                            if (reconstructed.exists() && reconstructed.length() > 0) {
+                                                foundPath = reconstructed.absolutePath
+                                                return
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        }
+
+                        queryCursor("${MediaStore.MediaColumns.DISPLAY_NAME} = ? COLLATE NOCASE", arrayOf(fileName))
+                        if (foundPath == null && !fileName.contains('.')) {
+                            queryCursor("${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? COLLATE NOCASE", arrayOf("$fileName.%"))
                         }
 
                         if (foundPath == null) {

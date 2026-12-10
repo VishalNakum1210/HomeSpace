@@ -6,6 +6,41 @@
       },
       "description": "Active HTTPS URL for the family HomeSpace backend server.",
       "valueType": "STRING"
+    },
+    "latest_app_version_code": {
+      "defaultValue": {
+        "value": "18"
+      },
+      "description": "Latest Android versionCode available for family phones (matches pubspec.yaml +buildNumber).",
+      "valueType": "NUMBER"
+    },
+    "latest_app_version_name": {
+      "defaultValue": {
+        "value": "0.8.3"
+      },
+      "description": "Human-readable version name shown on the Update page.",
+      "valueType": "STRING"
+    },
+    "min_app_version_code": {
+      "defaultValue": {
+        "value": "0"
+      },
+      "description": "Minimum required versionCode. If installed versionCode is lower, update is mandatory.",
+      "valueType": "NUMBER"
+    },
+    "apk_download_url": {
+      "defaultValue": {
+        "value": "https://beast-auckland-costa-solaris.trycloudflare.com/api/app/latest.apk"
+      },
+      "description": "Direct HTTPS URL to download the latest HomeSpace APK.",
+      "valueType": "STRING"
+    },
+    "update_release_notes": {
+      "defaultValue": {
+        "value": "Faster photo previews, improved video scrubbing, lower RAM usage, and automatic background video backup."
+      },
+      "description": "Release notes shown on the Update page.",
+      "valueType": "STRING"
     }
   }
 }
