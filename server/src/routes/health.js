@@ -15,6 +15,35 @@ export async function healthRoutes(fastify, options) {
     };
   });
 
+  fastify.get('/app/version', async (req, reply) => {
+    const apkPath = path.join(UPDATES_DIR, 'app-release.apk');
+    const versionJsonPath = path.join(UPDATES_DIR, 'version.json');
+    const hasApk = fs.existsSync(apkPath) && fs.statSync(apkPath).size > 0;
+    let versionCode = 0;
+    let versionName = '';
+    let minVersionCode = 0;
+    let releaseNotes = '';
+
+    if (fs.existsSync(versionJsonPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(versionJsonPath, 'utf8'));
+        versionCode = Number(parsed?.versionCode ?? 0) || 0;
+        versionName = String(parsed?.versionName ?? '').trim();
+        minVersionCode = Number(parsed?.minVersionCode ?? 0) || 0;
+        releaseNotes = String(parsed?.releaseNotes ?? '').trim();
+      } catch (_) {}
+    }
+
+    return {
+      hasApk,
+      versionCode,
+      versionName,
+      minVersionCode,
+      releaseNotes,
+      downloadPath: '/api/app/latest.apk',
+    };
+  });
+
   fastify.get('/app/latest.apk', async (req, reply) => {
     const apkPath = path.join(UPDATES_DIR, 'app-release.apk');
     if (!fs.existsSync(apkPath)) {

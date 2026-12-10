@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:firebase_core/firebase_core.dart';
@@ -110,7 +111,52 @@ class AppUpdateService {
     }
   }
 
-  static Future<AppUpdateInfo?> checkForUpdate() async {
+  static Future<AppUpdateInfo?> _checkServerVersion(
+    Uri serverUri,
+    AppVersionInfo current,
+  ) async {
+    final client = createHomeSpaceHttpClient();
+    try {
+      final uri = serverUri.resolve('/api/app/version');
+      final res = await client
+          .get(uri)
+          .timeout(const Duration(seconds: 5));
+      if (res.statusCode != 200) return null;
+      final data = jsonDecode(res.body);
+      if (data is! Map<String, dynamic>) return null;
+      final hasApk = data['hasApk'] == true;
+      final latestCode = (data['versionCode'] as num?)?.toInt() ?? 0;
+      if (!hasApk || latestCode <= current.versionCode) return null;
+
+      final latestName = (data['versionName'] as String?)?.trim() ?? '';
+      final minCode = (data['minVersionCode'] as num?)?.toInt() ?? 0;
+      final notes = (data['releaseNotes'] as String?)?.trim() ?? '';
+      final downloadPath =
+          (data['downloadPath'] as String?)?.trim() ?? '/api/app/latest.apk';
+
+      return AppUpdateInfo(
+        currentVersionCode: current.versionCode,
+        currentVersionName: current.versionName,
+        latestVersionCode: latestCode,
+        latestVersionName:
+            latestName.isNotEmpty ? latestName : 'v$latestCode',
+        minSupportedVersionCode: minCode,
+        downloadUri: serverUri.resolve(
+          downloadPath.isNotEmpty ? downloadPath : '/api/app/latest.apk',
+        ),
+        releaseNotes: notes,
+      );
+    } catch (e) {
+      debugPrint('AppUpdateService server check skipped/failed: $e');
+      return null;
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<AppUpdateInfo?> checkForUpdate({
+    Uri? fallbackServerUri,
+  }) async {
     if (debugMockChecker != null) {
       return debugMockChecker!();
     }
@@ -118,6 +164,13 @@ class AppUpdateService {
 
     final current = await getCurrentVersion();
     if (current == null) return null;
+
+    if (fallbackServerUri != null) {
+      final serverUpdate = await _checkServerVersion(fallbackServerUri, current);
+      if (serverUpdate != null) {
+        return serverUpdate;
+      }
+    }
 
     try {
       if (Firebase.apps.isEmpty) {
@@ -131,11 +184,27 @@ class AppUpdateService {
         apkDownloadUrlKey: '',
         releaseNotesKey: '',
       });
+      await rc.setConfigSettings(
+        RemoteConfigSettings(
+          fetchTimeout: const Duration(seconds: 5),
+          minimumFetchInterval: const Duration(seconds: 15),
+        ),
+      );
       await rc.fetchAndActivate();
 
       final latestCode = rc.getInt(latestVersionCodeKey);
-      final rawUrl = rc.getString(apkDownloadUrlKey);
-      final downloadUri = _parseUpdateUri(rawUrl);
+      final rawUrl = rc.getString(apkDownloadUrlKey).trim();
+      Uri? downloadUri;
+      if (rawUrl.isEmpty && fallbackServerUri != null) {
+        downloadUri = fallbackServerUri.resolve('/api/app/latest.apk');
+      } else if (rawUrl.startsWith('/') && fallbackServerUri != null) {
+        downloadUri = fallbackServerUri.resolve(rawUrl);
+      } else {
+        downloadUri = _parseUpdateUri(rawUrl);
+      }
+      debugPrint(
+        'AppUpdateService: current=${current.versionCode}, latest=$latestCode, url=$downloadUri',
+      );
       if (latestCode <= current.versionCode || downloadUri == null) {
         return null;
       }

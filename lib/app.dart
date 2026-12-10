@@ -70,7 +70,9 @@ class _HomeSpaceAppState extends State<HomeSpaceApp> {
     if (_checkedForUpdate) return;
     _checkedForUpdate = true;
     unawaited(() async {
-      final info = await AppUpdateService.checkForUpdate();
+      final info = await AppUpdateService.checkForUpdate(
+        fallbackServerUri: widget.session?.serverUri,
+      );
       if (!mounted || info == null || !info.isUpdateAvailable) return;
       navigatorKey.currentState?.push(
         MaterialPageRoute<void>(
